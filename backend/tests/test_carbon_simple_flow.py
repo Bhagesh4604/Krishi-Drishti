@@ -496,3 +496,72 @@ def test_ai_verifier_rejects_room_photo_and_passes_farm_photo(monkeypatch):
         assert farm_res["confidence"] >= 70
     finally:
         loop.close()
+
+
+def test_spotted_diseased_leaf_never_diagnosed_healthy(monkeypatch):
+    """Local disease predictor must catch visible leaf spots even if the tiny TFLite model votes healthy."""
+    import numpy as np
+    from backend.ml_models import local_disease_predictor as ldp
+
+    # Build a synthetic green cotton-like leaf against blue sky covered in white/brown necrotic leaf spots
+    leaf = np.zeros((224, 224, 3), dtype=np.uint8)
+    leaf[:, :] = [135, 178, 225]          # Blue sky background
+    leaf[30:200, 30:195] = [62, 118, 52]  # Green leaf lamina
+    for cy, cx in [(70, 75), (95, 115), (125, 85), (150, 140), (110, 155), (165, 95)]:
+        leaf[cy - 12:cy + 13, cx - 12:cx + 13] = [110, 78, 52]  # Brown necrotic border
+        leaf[cy - 7:cy + 8, cx - 7:cx + 8] = [215, 205, 195]    # Pale necrotic center
+
+    img = Image.fromarray(leaf, mode="RGB")
+    pathology = ldp._assess_leaf_pathology(img)
+    assert pathology["has_visible_disease"] is True, pathology
+    assert len(pathology["observed_symptoms"]) > 0
+
+    class _FakeHealthyKerasModel:
+        def predict(self, arr, verbose=0):
+            return np.array([[0.05, 0.95]], dtype=np.float32)
+
+    monkeypatch.setattr(
+        ldp,
+        "_load_model_once",
+        lambda: ("universal_keras", _FakeHealthyKerasModel(), ["Tomato_Septoria_leaf_spot", "Tomato_healthy"], None),
+    )
+    result = ldp.predict(img, mode="diagnosis")
+    assert "healthy" not in result["diagnosis"].lower(), result
+    assert len(result.get("observed_symptoms") or []) > 0, result
+
+
+def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
+    """Twilio SMS dispatch must work via REST without twilio SDK and normalize Indian/spaced numbers."""
+    import asyncio
+    import requests
+    import backend.routers.auth as auth_router
+
+    captured = {}
+
+    class _FakeResponse:
+        status_code = 201
+        text = '{"sid": "SM123"}'
+
+    def _fake_post(url, data=None, auth=None, timeout=8):
+        captured["url"] = url
+        captured["data"] = data
+        captured["auth"] = auth
+        return _FakeResponse()
+
+    monkeypatch.setenv("SMS_PROVIDER", "twilio")
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC_TEST_SID")
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test_auth_token")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+1 252 557 8172")
+    monkeypatch.setattr(requests, "post", _fake_post)
+
+    loop = asyncio.new_event_loop()
+    try:
+        res = loop.run_until_complete(auth_router.send_otp(auth_router.LoginRequest(phone="7483159830")))
+    finally:
+        loop.close()
+
+    assert res["message"] == "OTP sent successfully."
+    assert captured["url"].endswith("/Accounts/AC_TEST_SID/Messages.json")
+    assert captured["data"]["To"] == "+917483159830"
+    assert captured["data"]["From"] == "+12525578172"
+    assert auth_router.otp_store.get("+917483159830") in captured["data"]["Body"]

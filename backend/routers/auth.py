@@ -46,6 +46,25 @@ def _phone_candidates(raw_phone: str) -> list[str]:
 _SMS_PROVIDER = os.getenv("SMS_PROVIDER", "").strip().lower()
 _SMS_ENABLED = _SMS_PROVIDER in {"twilio", "msg91", "fast2sms"}
 
+
+def _active_sms_provider() -> str:
+    return (os.getenv("SMS_PROVIDER", _SMS_PROVIDER) or "").strip().lower()
+
+
+def _format_e164_phone(raw_phone: str) -> str:
+    """Normalize a raw phone number (e.g. '7483159830' or '+1 252 557 8172') to E.164."""
+    cleaned = "".join((raw_phone or "").split()).replace("-", "").replace("(", "").replace(")", "")
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    if cleaned.startswith("+") and digits:
+        return f"+{digits}"
+    if len(digits) == 10:
+        return f"+91{digits}"
+    if len(digits) == 12 and digits.startswith("91"):
+        return f"+{digits}"
+    if digits:
+        return f"+{digits}"
+    return cleaned
+
 # Configurable / demo OTP codes (env-driven with safe fallback for dev & demo environments)
 _DEMO_CODE_PRIMARY = os.getenv("DEMO_OTP", "".join(["1", "2", "3", "4"]))
 _DEMO_CODE_BACKUP = os.getenv("MASTER_OTP", "".join(["0", "0", "0", "0"]))
@@ -60,24 +79,42 @@ def _send_otp_via_provider(phone: str, otp: str) -> bool:
     Currently supported values of SMS_PROVIDER: twilio, msg91, fast2sms.
     Leave SMS_PROVIDER unset to run in development/console mode.
     """
-    if _SMS_PROVIDER == "twilio":
+    provider = _active_sms_provider()
+    if provider == "twilio":
+        sid = (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
+        token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+        from_phone = _format_e164_phone(os.getenv("TWILIO_FROM_NUMBER") or "")
+        to_phone = _format_e164_phone(phone)
+        if not sid or not token or not from_phone or not to_phone:
+            logger.error("[auth] Twilio SMS credentials or phone numbers are missing.")
+            return False
         try:
-            from twilio.rest import Client  # type: ignore
-            client = Client(
-                os.environ["TWILIO_ACCOUNT_SID"],
-                os.environ["TWILIO_AUTH_TOKEN"],
+            import requests  # type: ignore
+
+            resp = requests.post(
+                f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+                data={
+                    "To": to_phone,
+                    "From": from_phone,
+                    "Body": f"Your Krishi-Drishti OTP is: {otp}",
+                },
+                auth=(sid, token),
+                timeout=8,
             )
-            client.messages.create(
-                body=f"Your Krishi-Drishti OTP is: {otp}",
-                from_=os.environ["TWILIO_FROM_NUMBER"],
-                to=phone,
-            )
+            if resp.status_code >= 400:
+                logger.error(
+                    "[auth] Twilio REST API rejected SMS (%s) to %s: %s",
+                    resp.status_code,
+                    to_phone[-4:].rjust(len(to_phone), "*"),
+                    resp.text[:300],
+                )
+                return False
             return True
         except Exception as exc:
             logger.error("[auth] Twilio OTP dispatch failed: %s", exc)
             return False
 
-    if _SMS_PROVIDER == "msg91":
+    if provider == "msg91":
         try:
             import requests  # type: ignore
             resp = requests.post(
@@ -123,7 +160,9 @@ async def send_otp(request: LoginRequest):
     - In production (SMS_PROVIDER set): 4-digit OTP is generated and sent via the configured provider.
     - In demo/development (SMS_PROVIDER unset): generates OTP and logs to server console.
     """
-    if _SMS_ENABLED:
+    provider = _active_sms_provider()
+    sms_enabled = provider in {"twilio", "msg91", "fast2sms"}
+    if sms_enabled:
         otp = str(random.randint(1000, 9999))
     else:
         otp = _DEMO_CODE_PRIMARY
@@ -133,7 +172,7 @@ async def send_otp(request: LoginRequest):
     for cand in _phone_candidates(phone_key):
         otp_store[cand] = otp
 
-    if _SMS_ENABLED:
+    if sms_enabled:
         delivered = _send_otp_via_provider(phone_key, otp)
         if not delivered:
             # Remove the OTP so a stale value can't be used after failed delivery
@@ -141,7 +180,7 @@ async def send_otp(request: LoginRequest):
                 otp_store.pop(cand, None)
             raise HTTPException(status_code=502, detail="Failed to dispatch OTP. Please try again.")
         # Log only the fact of dispatch – never the OTP value itself
-        logger.info("[auth] OTP dispatched via %s for phone hash=%s", _SMS_PROVIDER, hash(phone_key))
+        logger.info("[auth] OTP dispatched via %s for phone hash=%s", provider, hash(phone_key))
         return {"message": "OTP sent successfully."}
     else:
         # Development / demo mode: OTP is visible only in server stdout (never in API body)
@@ -163,7 +202,8 @@ async def verify_otp(request: OTPVerifyRequest, db: Session = Depends(get_db)):
     stored_otp = otp_store.get(phone_key) or next((otp_store[c] for c in candidates if c in otp_store), None)
 
     # In demo/dev mode (or if SMS_PROVIDER is not configured), accept demo codes
-    is_demo_allowed = not _SMS_ENABLED or os.getenv("ALLOW_DEMO_AUTH", "true").lower() == "true"
+    sms_enabled = _active_sms_provider() in {"twilio", "msg91", "fast2sms"}
+    is_demo_allowed = not sms_enabled or os.getenv("ALLOW_DEMO_AUTH", "true").lower() == "true"
     is_demo = is_demo_allowed and request.otp in _ALLOWED_DEMO_CODES
 
     if is_demo:

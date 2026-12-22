@@ -33,11 +33,11 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: USE_LOCAL_DISEASE_MODEL
-        value: "true"
+        value: "false"
       - key: DISEASE_INFERENCE_TIMEOUT_SECONDS
         value: "12.0"
       - key: GEMINI_INFERENCE_TIMEOUT_SECONDS
-        value: "10.0"
+        value: "20.0"
 
       # ── Database ─────────────────────────────────────────────────────────
       # WARNING: SQLite on Render's ephemeral disk loses all data on each deploy.

@@ -10,8 +10,10 @@ try:
 except ModuleNotFoundError:
     genai = None
 
-from PIL import Image
+from PIL import Image, ImageOps
 import io
+import json as _json
+import re as _re
 from ..database import get_db
 from ..models import ChatMessage, User, StressReport
 from ..dependencies import get_current_user, get_current_user_optional
@@ -525,7 +527,7 @@ def _generate_chat_response(prompt: str, user_message: str = "", user: User = No
 
 
 DISEASE_INFERENCE_TIMEOUT = float(os.getenv("DISEASE_INFERENCE_TIMEOUT_SECONDS", "60.0"))  # 60s covers Keras cold-load + inference
-GEMINI_INFERENCE_TIMEOUT = float(os.getenv("GEMINI_INFERENCE_TIMEOUT_SECONDS", "10.0"))
+GEMINI_INFERENCE_TIMEOUT = float(os.getenv("GEMINI_INFERENCE_TIMEOUT_SECONDS", "20.0"))
 
 
 def _safe_delayed_fallback(reason: str = "server load") -> dict:
@@ -633,7 +635,7 @@ async def diagnose_crop(
     # ════════════════════════════════════════════════════════════════════════
     gemini = _get_gemini_model()
 
-    if gemini is None:
+    if gemini is None or not getattr(gemini, "client", None):
         # No Gemini key configured
         if not _use_local_model():
             logger.info("[diagnose] Gemini unconfigured, attempting local model...")
@@ -670,15 +672,17 @@ async def diagnose_crop(
         Farmer-reported symptoms: {symptom_context or 'not provided'}.
 
         Treat farmer notes as context, not proof. Describe only visual evidence visible in the image.
-        First assess whether the image clearly shows a crop and a diagnostic symptom. If it is blurry,
+        First assess whether the image clearly shows a crop and a diagnostic symptom (such as leaf spots,
+        necrotic lesions, chlorosis, blight, mildew, rust, or insect feeding). If it is blurry,
         too distant, poorly lit, not a plant, or the visible evidence does not distinguish likely causes,
-        say that no diagnosis can be confirmed. Never invent a disease, pest, symptom, or crop.
+        say that no diagnosis can be confirmed. Never label a leaf with visible lesions or spots as Healthy.
+        Never invent a disease, pest, symptom, or crop.
         Return only valid JSON with this schema:
         {{
-          "crop_identification": "crop name or null",
+          "crop_identification": "crop name (best match) or null",
           "image_quality": "good|fair|poor",
           "observed_symptoms": ["visible signs only"],
-          "diagnosis": "likely disease/pest name, Healthy, or Unable to confirm",
+          "diagnosis": "likely disease/pest condition, Healthy, or Unable to confirm",
           "confidence_level": "low|moderate|high",
           "summary": "brief explanation grounded in visible evidence",
           "differential_diagnoses": ["plausible alternative or non-disease cause"],
@@ -693,14 +697,33 @@ async def diagnose_crop(
         """
 
     try:
+        rgb_img = ImageOps.exif_transpose(image).convert("RGB")
+        rgb_copy = rgb_img.copy()
+        rgb_copy.thumbnail((1024, 1024))
+        jpeg_buf = io.BytesIO()
+        rgb_copy.save(jpeg_buf, format="JPEG", quality=85)
+        gemini_contents = [prompt, rgb_copy]
+        try:
+            from google.genai import types
+            gemini_contents = [
+                prompt,
+                types.Part.from_bytes(data=jpeg_buf.getvalue(), mime_type="image/jpeg"),
+            ]
+        except Exception:
+            pass
+
         response = await asyncio.wait_for(
-            loop.run_in_executor(None, lambda: gemini.generate_content([prompt, image])),
+            loop.run_in_executor(None, lambda: gemini.generate_content(gemini_contents)),
             timeout=GEMINI_INFERENCE_TIMEOUT,
         )
-        import json
-        import re
-        cleaned = re.sub(r'```json|```', '', response.text).strip()
-        analysis = json.loads(cleaned)
+        cleaned = _re.sub(r'```json|```', '', (getattr(response, "text", None) or "")).strip()
+        try:
+            analysis = _json.loads(cleaned)
+        except Exception:
+            match = _re.search(r"\{[\s\S]*\}", cleaned)
+            if not match:
+                raise
+            analysis = _json.loads(match.group(0))
         if mode == "grading":
             if not isinstance(analysis.get("remedies"), list):
                 analysis["remedies"] = []
@@ -712,11 +735,11 @@ async def diagnose_crop(
         level = str(analysis.get("confidence_level", "low")).strip().lower()
         if level not in {"low", "moderate", "high"}:
             level = "low"
-        image_quality = str(analysis.get("image_quality", "unknown")).strip().lower()
+        image_quality = str(analysis.get("image_quality", "fair")).strip().lower()
         if image_quality not in {"good", "fair", "poor"}:
-            image_quality = "unknown"
+            image_quality = "fair"
         diagnosis = str(analysis.get("diagnosis") or "Unable to confirm").strip()
-        needs_review = level == "low" or image_quality in {"poor", "unknown"} or diagnosis.lower() in {"unable to confirm", "unknown", "uncertain"}
+        needs_review = level == "low" or image_quality == "poor" or diagnosis.lower() in {"unable to confirm", "unknown", "uncertain"}
         if needs_review:
             analysis["diagnosis"] = "Unable to confirm from this photo"
             analysis["summary"] = (

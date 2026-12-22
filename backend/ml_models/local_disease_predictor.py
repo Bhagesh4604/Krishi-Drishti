@@ -25,7 +25,7 @@ import time
 from typing import Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 
 # ── Render / Low-Memory Environment Variables ────────────────────────────────
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
@@ -207,92 +207,164 @@ def _load_model_once() -> tuple:
         if _load_attempted:
             return _engine_type, _model, _classes, _load_error
 
-        _load_attempted = True
-
-        # ── 1. Strategy A: Universal Model V2 (74 Classes) ───────────────────
-        if os.path.exists(_UNIVERSAL_MODEL_PATH) and os.path.exists(_UNIVERSAL_INDICES_PATH):
-            try:
-                with open(_UNIVERSAL_INDICES_PATH, "r", encoding="utf-8") as f:
-                    raw_indices = json.load(f)
-                    # Sort classes by their integer index to guarantee alignment
-                    _classes = [k for k, v in sorted(raw_indices.items(), key=lambda item: item[1])]
-
-                import tensorflow as tf
-                # Enforce single-thread CPU execution to maintain low memory on Render
+        try:
+            # ── 1. Strategy A: Universal Model V2 (74 Classes) ───────────────────
+            if os.path.exists(_UNIVERSAL_MODEL_PATH) and os.path.exists(_UNIVERSAL_INDICES_PATH):
                 try:
-                    tf.config.threading.set_inter_op_parallelism_threads(1)
-                    tf.config.threading.set_intra_op_parallelism_threads(1)
-                except Exception:
-                    pass
+                    with open(_UNIVERSAL_INDICES_PATH, "r", encoding="utf-8") as f:
+                        raw_indices = json.load(f)
+                        # Sort classes by their integer index to guarantee alignment
+                        _classes = [k for k, v in sorted(raw_indices.items(), key=lambda item: item[1])]
 
-                _model = tf.keras.models.load_model(_UNIVERSAL_MODEL_PATH, compile=False)
-                _engine_type = "universal_keras"
-                _load_error = None
-                logger.info(
-                    "[LocalDiseasePredictor] Universal Model V2 loaded successfully: %d classes (%.1f MB).",
-                    len(_classes), os.path.getsize(_UNIVERSAL_MODEL_PATH) / 1e6
-                )
-                return _engine_type, _model, _classes, None
-            except Exception as e:
-                logger.warning("[LocalDiseasePredictor] Universal model load failed (%s); trying TFLite...", e)
-
-        # ── 2. Strategy B: Ultra-lightweight TFLite (15 classes) ─────────────
-        if os.path.exists(_TFLITE_PATH) and os.path.exists(_LEGACY_LABELS_PATH):
-            try:
-                with open(_LEGACY_LABELS_PATH, "r", encoding="utf-8") as f:
-                    _classes = json.load(f)["classes"]
-
-                Interpreter = None
-                try:
-                    from ai_edge_litert.interpreter import Interpreter
-                except ImportError:
-                    pass
-                if Interpreter is None:
+                    import tensorflow as tf
+                    # Enforce single-thread CPU execution to maintain low memory on Render
                     try:
-                        from tflite_runtime.interpreter import Interpreter
-                    except ImportError:
-                        pass
-                if Interpreter is None:
-                    try:
-                        import tensorflow as tf
-                        Interpreter = tf.lite.Interpreter
-                    except ImportError:
+                        tf.config.threading.set_inter_op_parallelism_threads(1)
+                        tf.config.threading.set_intra_op_parallelism_threads(1)
+                    except Exception:
                         pass
 
-                if Interpreter is not None:
-                    interpreter = Interpreter(model_path=_TFLITE_PATH, num_threads=1)
-                    interpreter.allocate_tensors()
-                    _tflite_input_details = interpreter.get_input_details()
-                    _tflite_output_details = interpreter.get_output_details()
-                    _model = interpreter
-                    _engine_type = "tflite"
+                    _model = tf.keras.models.load_model(_UNIVERSAL_MODEL_PATH, compile=False)
+                    _engine_type = "universal_keras"
                     _load_error = None
                     logger.info(
-                        "[LocalDiseasePredictor] TFLite model loaded successfully: %d classes (%.1f MB).",
-                        len(_classes), os.path.getsize(_TFLITE_PATH) / 1e6
+                        "[LocalDiseasePredictor] Universal Model V2 loaded successfully: %d classes (%.1f MB).",
+                        len(_classes), os.path.getsize(_UNIVERSAL_MODEL_PATH) / 1e6
                     )
                     return _engine_type, _model, _classes, None
-            except Exception as e:
-                logger.warning("[LocalDiseasePredictor] TFLite load failed: %s", e)
+                except Exception as e:
+                    logger.warning("[LocalDiseasePredictor] Universal model load failed (%s); trying TFLite...", e)
 
-        # ── 3. Strategy C: Legacy EfficientNet Keras ─────────────────────────
-        if os.path.exists(_LEGACY_MODEL_PATH) and os.path.exists(_LEGACY_LABELS_PATH):
-            try:
-                with open(_LEGACY_LABELS_PATH, "r", encoding="utf-8") as f:
-                    _classes = json.load(f)["classes"]
+            # ── 2. Strategy B: Ultra-lightweight TFLite (15 classes) ─────────────
+            if os.path.exists(_TFLITE_PATH) and os.path.exists(_LEGACY_LABELS_PATH):
+                try:
+                    with open(_LEGACY_LABELS_PATH, "r", encoding="utf-8") as f:
+                        _classes = json.load(f)["classes"]
 
-                import tensorflow as tf
-                _model = tf.keras.models.load_model(_LEGACY_MODEL_PATH, compile=False)
-                _engine_type = "legacy_keras"
-                _load_error = None
-                logger.info("[LocalDiseasePredictor] Legacy Keras model loaded: %d classes.", len(_classes))
-                return _engine_type, _model, _classes, None
-            except Exception as e:
-                logger.warning("[LocalDiseasePredictor] Legacy Keras load failed: %s", e)
+                    Interpreter = None
+                    try:
+                        from ai_edge_litert.interpreter import Interpreter
+                    except ImportError:
+                        pass
+                    if Interpreter is None:
+                        try:
+                            from tflite_runtime.interpreter import Interpreter
+                        except ImportError:
+                            pass
+                    if Interpreter is None:
+                        try:
+                            import tensorflow as tf
+                            Interpreter = tf.lite.Interpreter
+                        except ImportError:
+                            pass
 
-        _load_error = "No supported disease vision model could be loaded."
-        logger.error("[LocalDiseasePredictor] %s", _load_error)
-        return None, None, None, _load_error
+                    if Interpreter is not None:
+                        interpreter = Interpreter(model_path=_TFLITE_PATH, num_threads=1)
+                        interpreter.allocate_tensors()
+                        _tflite_input_details = interpreter.get_input_details()
+                        _tflite_output_details = interpreter.get_output_details()
+                        _model = interpreter
+                        _engine_type = "tflite"
+                        _load_error = None
+                        logger.info(
+                            "[LocalDiseasePredictor] TFLite model loaded successfully: %d classes (%.1f MB).",
+                            len(_classes), os.path.getsize(_TFLITE_PATH) / 1e6
+                        )
+                        return _engine_type, _model, _classes, None
+                except Exception as e:
+                    logger.warning("[LocalDiseasePredictor] TFLite load failed: %s", e)
+
+            # ── 3. Strategy C: Legacy EfficientNet Keras ─────────────────────────
+            if os.path.exists(_LEGACY_MODEL_PATH) and os.path.exists(_LEGACY_LABELS_PATH):
+                try:
+                    with open(_LEGACY_LABELS_PATH, "r", encoding="utf-8") as f:
+                        _classes = json.load(f)["classes"]
+
+                    import tensorflow as tf
+                    _model = tf.keras.models.load_model(_LEGACY_MODEL_PATH, compile=False)
+                    _engine_type = "legacy_keras"
+                    _load_error = None
+                    logger.info("[LocalDiseasePredictor] Legacy Keras model loaded: %d classes.", len(_classes))
+                    return _engine_type, _model, _classes, None
+                except Exception as e:
+                    logger.warning("[LocalDiseasePredictor] Legacy Keras load failed: %s", e)
+
+            _load_error = "No supported disease vision model could be loaded."
+            logger.error("[LocalDiseasePredictor] %s", _load_error)
+            return None, None, None, _load_error
+        finally:
+            _load_attempted = True
+
+
+def _assess_leaf_pathology(image: Image.Image) -> dict:
+    """Detect visible foliar lesions, necrotic holes/spots, and chlorosis inside leaf tissue."""
+    try:
+        sample = ImageOps.exif_transpose(image).convert("RGB")
+        sample.thumbnail((160, 160), Image.LANCZOS)
+        arr = np.array(sample, dtype=np.float32)
+        r = arr[:, :, 0]
+        g = arr[:, :, 1]
+        b = arr[:, :, 2]
+
+        max_c = np.maximum(np.maximum(r, g), b)
+        min_c = np.minimum(np.minimum(r, g), b)
+        exg = 2.0 * g - r - b
+
+        # Green leaf pixels vs bright blue/overcast background sky
+        green_leaf = (g > r + 4.0) & (g > b + 4.0) & (exg > 12.0)
+        sky_bg = (b > r + 10.0) & (b >= g - 4.0)
+
+        # Build a coarse leaf envelope using MaxFilter so white/brown lesions inside a leaf are counted,
+        # while bright sky corners outside the leaf are ignored.
+        leaf_mask_img = Image.fromarray((green_leaf.astype(np.uint8) * 255), mode="L")
+        dilated = np.array(leaf_mask_img.filter(ImageFilter.MaxFilter(size=15))) > 127
+        leaf_region = dilated & ~sky_bg
+
+        green_count = int(np.sum(green_leaf))
+        region_count = max(1, int(np.sum(leaf_region)))
+
+        brown_lesions = leaf_region & (r > g + 6.0) & (g >= b - 5.0) & ((r - b) > 16.0) & (max_c < 215.0)
+        pale_necrosis = (
+            leaf_region
+            & ~green_leaf
+            & ~brown_lesions
+            & (max_c > 138.0)
+            & ((r + g + b) / 3.0 > 130.0)
+            & (r >= b - 10.0)
+        )
+        yellow_chlorosis = leaf_region & ~green_leaf & (r >= g - 6.0) & (g > b + 20.0) & (r > 105.0)
+
+        brown_pct = float(np.sum(brown_lesions)) / region_count
+        pale_pct = float(np.sum(pale_necrosis)) / region_count
+        chlorosis_pct = float(np.sum(yellow_chlorosis)) / region_count
+        lesion_pct = brown_pct + pale_pct
+
+        signs: list[str] = []
+        if pale_pct >= 0.03:
+            signs.append("Pale tan/white necrotic leaf spots and tissue lesions")
+        if brown_pct >= 0.03:
+            signs.append("Dark brown/reddish lesion borders on foliage")
+        if chlorosis_pct >= 0.05:
+            signs.append("Yellowing/chlorotic zones across the leaf blade")
+
+        return {
+            "has_foliage": green_count >= 120,
+            "lesion_pct": lesion_pct,
+            "chlorosis_pct": chlorosis_pct,
+            "brown_pct": brown_pct,
+            "pale_pct": pale_pct,
+            "observed_symptoms": signs,
+            "has_visible_disease": (green_count >= 120) and (lesion_pct >= 0.055 or chlorosis_pct >= 0.12),
+        }
+    except Exception as exc:
+        logger.debug("[LocalDiseasePredictor] Pathology screen skipped: %s", exc)
+        return {
+            "has_foliage": True,
+            "lesion_pct": 0.0,
+            "chlorosis_pct": 0.0,
+            "observed_symptoms": [],
+            "has_visible_disease": False,
+        }
 
 
 def _preprocess(image: Image.Image, scale_to_unit: bool = True) -> np.ndarray:
@@ -431,13 +503,42 @@ def predict(
         # Standard Diagnosis Mode. A softmax value is a model score, not a
         # calibrated disease probability or a crop-health measurement.
         crop_matches = _crop_matches_context(crop_type, raw_key)
+        pathology = _assess_leaf_pathology(image)
+        observed_symptoms = list(pathology.get("observed_symptoms") or [])
         low_signal = confidence < 35 or not crop_matches
         safe_remedies = [
             remedy for remedy in remedies
             if str(remedy.get("type", "")).lower() in {"cultural", "organic"}
         ]
-        if low_signal:
+        analysis_status = "screening_only"
+        confidence_level = "screening"
+        image_quality = "fair" if pathology.get("has_foliage") else "unknown"
+
+        if is_healthy and (pathology.get("has_visible_disease") or bool(symptoms.strip())):
+            # Guard against PlantVillage TFLite misclassifying non-Tomato diseased leaves as Tomato_healthy.
+            diagnosis = "Leaf Spot / Foliar Lesions Detected (Unconfirmed Pathogen)"
+            if not observed_symptoms and symptoms.strip():
+                observed_symptoms = [symptoms.strip()[:160]]
+            summary = (
+                "Visible spotting or necrotic lesions were detected on the leaf surface "
+                f"(the generic 15-class local model scored '{clean_name}', which does not cover all crops). "
+                "Inspect for fungal leaf spot, Alternaria, Cercospora, or bacterial blight and confirm with Gemini AI or an agronomist."
+            )
+            safe_remedies = [
+                {"title": "Remove Heavily Spotted Leaves", "desc": "Prune and safely discard badly infected lower leaves to slow spore spread.", "type": "cultural"},
+                {"title": "Avoid Overhead Wetting", "desc": "Water at the root zone in morning hours so foliage stays dry.", "type": "cultural"},
+                {"title": "Botanical / Bio Protectant", "desc": "Consider neem oil (3-5 mL/L) or Trichoderma/Pseudomonas spray while confirming the pathogen.", "type": "organic"},
+            ]
+        elif is_healthy and not crop_type.strip() and engine == "tflite":
+            diagnosis = "Healthy Foliage Screening (Crop Unconfirmed)"
+            summary = (
+                f"No major foliar lesions detected on screen (local pattern closest to {clean_name}). "
+                "Select your crop name or enable Gemini Vision for exact crop-level verification."
+            )
+        elif low_signal:
             diagnosis = "Unable to confirm from this photo"
+            analysis_status = "needs_review"
+            confidence_level = "low"
             if not crop_matches:
                 summary = (
                     f"The model's possible match ({clean_name}) does not match the crop you entered "
@@ -458,22 +559,22 @@ def predict(
             )
 
         logger.info(
-            "[LocalDiseasePredictor] Prediction (%s): %s (conf=%d%%, latency=%.1fms)",
-            engine, diagnosis, confidence, latency_ms
+            "[LocalDiseasePredictor] Prediction (%s): %s (conf=%d%%, lesion=%.1f%%, latency=%.1fms)",
+            engine, diagnosis, confidence, float(pathology.get("lesion_pct", 0.0)) * 100.0, latency_ms
         )
 
         return {
             "diagnosis": diagnosis,
             "confidence": confidence,
             "model_score": confidence,
-            "confidence_level": "low" if low_signal else "screening",
-            "analysis_status": "needs_review" if low_signal else "screening_only",
+            "confidence_level": confidence_level,
+            "analysis_status": analysis_status,
             "analysis_method": "Local crop vision model",
             "crop_identification": crop_type.strip() or None,
             "farmer_growth_stage": growth_stage.strip() or None,
             "farmer_symptom_context": symptoms.strip() or None,
-            "image_quality": "unknown",
-            "observed_symptoms": [],
+            "image_quality": image_quality,
+            "observed_symptoms": observed_symptoms,
             "summary": summary,
             "health_score": None,
             "remedies": safe_remedies,
