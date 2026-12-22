@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
-  Leaf, Satellite, ArrowRight, BrainCircuit, Globe, 
-  Database, ShieldCheck, CheckCircle2, Factory, HandCoins, Sprout,
+  Leaf, Satellite, BrainCircuit, 
+  Database, ShieldCheck, Factory, Sprout,
   Droplets, Users, Sun, TrendingUp, Bug
 } from 'lucide-react';
 

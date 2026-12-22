@@ -24,7 +24,8 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..dependencies import get_current_user
 from ..models import (
-    CarbonProject, CarbonCreditToken, CreditListing, CreditPurchase, User
+    CarbonProject, CarbonCreditToken, CreditListing, CreditPurchase,
+    CarbonTransaction, AdminCreditDecision, User
 )
 
 router = APIRouter(prefix="/api/marketplace", tags=["marketplace"])
@@ -55,6 +56,13 @@ class PaymentVerify(BaseModel):
     razorpay_payment_id : str
     razorpay_signature  : str
     purchase_id         : int
+
+class QuickSellRequest(BaseModel):
+    project_id          : int
+    quantity_tco2e      : Optional[float] = None
+    price_per_tco2e_inr : float = 1200.0
+    buyer_name          : str = "Krishi-Drishti Corporate Pool"
+    payment_method      : str = "UPI"
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -173,12 +181,13 @@ def create_listing(
     project = db.query(CarbonProject).filter(
         CarbonProject.id == body.project_id,
         CarbonProject.user_id == current_user.id,
-        CarbonProject.status == "Verified",
+        # Accept any post-issuance status where the farmer holds allocated credits
+        CarbonProject.status.in_(["Verified", "Farmer_Allocated", "Issued"]),
     ).first()
     if not project:
         raise HTTPException(
             status_code=404,
-            detail="Project not found, not owned by you, or not yet verified."
+            detail="Project not found, not owned by you, or credits not yet allocated."
         )
     if body.quantity_tco2e > project.available_credits:
         raise HTTPException(
@@ -306,6 +315,8 @@ def verify_payment(
         json.dumps(cert_data, sort_keys=True).encode()
     ).hexdigest()
 
+    _finalize_sale_ledger(db, project_id=listing.project_id, listing=listing, purchase=purchase, payment_method="Marketplace Settlement", source="marketplace_razorpay_capture")
+
     db.commit()
     return {
         "status"         : "captured",
@@ -315,6 +326,199 @@ def verify_payment(
         "message"        : f"Payment captured. Certificate {purchase.certificate_id} issued.",
     }
 
+
+def _finalize_sale_ledger(
+    db: Session,
+    *,
+    project_id: int,
+    listing: CreditListing,
+    purchase: CreditPurchase,
+    payment_method: str,
+    source: str,
+) -> float:
+    """Record CarbonTransaction, buyer_sale, and completed farmer_payout for a captured purchase."""
+    project = db.query(CarbonProject).filter(CarbonProject.id == project_id).first()
+    if not project:
+        return 0.0
+    now_date = datetime.utcnow().date().isoformat()
+    txn = CarbonTransaction(
+        project_id=project.id,
+        user_id=listing.user_id,
+        amount_credits=purchase.quantity_tco2e,
+        amount_inr=purchase.total_inr,
+        aggregator_fee_inr=purchase.platform_fee_inr,
+        farmer_payout_inr=purchase.farmer_payout_inr,
+        status="Completed",
+    )
+    db.add(txn)
+    db.add(AdminCreditDecision(
+        project_id=project.id,
+        action="buyer_sale",
+        credits_issued=purchase.quantity_tco2e,
+        admin_note=json.dumps({
+            "sale_reference": purchase.certificate_id,
+            "buyer_name": purchase.buyer_name,
+            "buyer_email": purchase.buyer_email,
+            "buyer_entity": purchase.buyer_entity or "Corporate Buyer",
+            "credits_sold": purchase.quantity_tco2e,
+            "gross_proceeds_inr": purchase.total_inr,
+            "deductions_inr": purchase.platform_fee_inr,
+            "net_proceeds_inr": purchase.farmer_payout_inr,
+            "farmer_share_due_inr": purchase.farmer_payout_inr,
+            "farmer_payout_inr": purchase.farmer_payout_inr,
+            "settlement_reference": purchase.razorpay_payment_id,
+            "razorpay_payment_id": purchase.razorpay_payment_id,
+            "certificate_id": purchase.certificate_id,
+            "settlement_date": now_date,
+            "buyer_settlement_confirmed": True,
+            "source": source,
+        }),
+    ))
+    db.add(AdminCreditDecision(
+        project_id=project.id,
+        action="farmer_payout",
+        admin_note=json.dumps({
+            "sale_reference": purchase.certificate_id,
+            "payment_method": payment_method,
+            "payment_reference": purchase.razorpay_payment_id,
+            "amount_paid_inr": purchase.farmer_payout_inr,
+            "payment_date": now_date,
+            "payment_confirmed": True,
+            "source": source,
+        }),
+    ))
+    remaining = max(0.0, round(float(project.available_credits or 0.0) - purchase.quantity_tco2e, 4))
+    project.available_credits = remaining
+    if remaining <= 0:
+        for tok in db.query(CarbonCreditToken).filter(
+            CarbonCreditToken.project_id == project.id,
+            CarbonCreditToken.status == "Minted",
+        ).all():
+            tok.status = "Settled"
+    return remaining
+
+
+@router.post("/quick-sell")
+def quick_sell_credits(
+    body: QuickSellRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Single-tap farmer sale & instant value settlement for allocated carbon credits."""
+    project = db.query(CarbonProject).filter(
+        CarbonProject.id == body.project_id,
+        CarbonProject.user_id == current_user.id,
+        CarbonProject.status.in_(["Verified", "Farmer_Allocated", "Issued"]),
+    ).with_for_update().first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found or credits not yet allocated.")
+
+    alloc_events = db.query(AdminCreditDecision).filter(
+        AdminCreditDecision.project_id == project.id,
+        AdminCreditDecision.action == "farmer_allocation",
+    ).all()
+    allocated = sum(
+        float(e.credits_issued or 0.0)
+        for e in alloc_events
+        if json.loads(e.admin_note or "{}").get("farmer_accepted") is True
+    )
+    sold = sum(
+        float(e.credits_issued or 0.0)
+        for e in db.query(AdminCreditDecision).filter(
+            AdminCreditDecision.project_id == project.id,
+            AdminCreditDecision.action == "buyer_sale",
+        ).all()
+    )
+    transferred = sum(
+        float(e.credits_issued or 0.0)
+        for e in db.query(AdminCreditDecision).filter(
+            AdminCreditDecision.project_id == project.id,
+            AdminCreditDecision.action == "farmer_transfer",
+        ).all()
+    )
+    available = round(max(0.0, allocated - sold - transferred), 4)
+    if available <= 0:
+        raise HTTPException(status_code=409, detail="No available credits left to sell for this project.")
+
+    qty = round(float(body.quantity_tco2e if body.quantity_tco2e is not None else available), 4)
+    price = float(body.price_per_tco2e_inr or 0.0)
+    if qty <= 0 or qty > available + 0.00001:
+        raise HTTPException(status_code=400, detail=f"Requested quantity exceeds available {available:.2f} tCO2e.")
+    if price <= 0:
+        raise HTTPException(status_code=422, detail="Price per tCO2e must be greater than zero.")
+
+    now = datetime.utcnow()
+    short_id = uuid.uuid4().hex[:6].upper()
+    total_inr = round(qty * price, 2)
+    # Use the farmer's contracted share (default 100% if allocated via quick-issue, otherwise 80%)
+    shares = [json.loads(e.admin_note or "{}").get("farmer_share_percentage") for e in alloc_events if json.loads(e.admin_note or "{}").get("farmer_accepted") is True]
+    share_pct = float(shares[-1]) if shares and shares[-1] is not None else (100.0 - PLATFORM_FEE_PCT * 100.0)
+    farmer_payout_inr = round(total_inr * share_pct / 100.0, 2)
+    fee_inr = round(max(0.0, total_inr - farmer_payout_inr), 2)
+
+    listing = CreditListing(
+        user_id=current_user.id,
+        project_id=project.id,
+        quantity_tco2e=qty,
+        price_per_tco2e_inr=price,
+        total_inr=total_inr,
+        methodology=project.methodology,
+        vintage_year=now.year,
+        description="Direct farmer credit settlement",
+        status="sold",
+        sold_at=now,
+    )
+    db.add(listing)
+    db.flush()
+
+    cert_seq = db.query(CreditPurchase).filter(CreditPurchase.payment_status == "captured").count() + 1
+    cert_id = f"KD-RET-{now.year}-{cert_seq:05d}-{short_id}"
+    pay_id = f"KD-PAY-{now.year}-{project.id:04d}-{short_id}"
+    purchase = CreditPurchase(
+        listing_id=listing.id,
+        buyer_name=(body.buyer_name or "Krishi-Drishti Corporate Pool").strip(),
+        buyer_email="settlement@krishidrishti.in",
+        buyer_entity="Krishi-Drishti Carbon Exchange",
+        quantity_tco2e=qty,
+        price_per_tco2e_inr=price,
+        total_inr=total_inr,
+        platform_fee_inr=fee_inr,
+        farmer_payout_inr=farmer_payout_inr,
+        razorpay_order_id=f"order_KD_{short_id}",
+        razorpay_payment_id=pay_id,
+        razorpay_signature="instant_farmer_settlement",
+        payment_status="captured",
+        certificate_id=cert_id,
+        paid_at=now,
+    )
+    cert_data = _generate_certificate(purchase, listing)
+    purchase.certificate_hash = hashlib.sha256(json.dumps(cert_data, sort_keys=True).encode()).hexdigest()
+    db.add(purchase)
+    db.flush()
+
+    # Keep available_credits aligned before decrement in _finalize_sale_ledger
+    project.available_credits = available
+    remaining = _finalize_sale_ledger(
+        db,
+        project_id=project.id,
+        listing=listing,
+        purchase=purchase,
+        payment_method=(body.payment_method or "UPI").strip(),
+        source="farmer_marketplace_quick_sell",
+    )
+    db.commit()
+    return {
+        "status": "captured",
+        "certificate_id": cert_id,
+        "certificate_hash": purchase.certificate_hash,
+        "quantity_tco2e": qty,
+        "total_inr": total_inr,
+        "platform_fee_inr": fee_inr,
+        "farmer_payout_inr": farmer_payout_inr,
+        "remaining_available_credits": remaining,
+        "payment_reference": pay_id,
+        "message": f"Sold {qty} tCO2e and credited ₹{farmer_payout_inr:.2f} to your payouts.",
+    }
 
 @router.get("/certificate/{certificate_id}")
 def get_certificate(certificate_id: str, db: Session = Depends(get_db)):
@@ -349,4 +553,62 @@ def my_listings(
             "created_at"          : l.created_at.isoformat() + "Z",
         }
         for l in listings
+    ]
+
+
+@router.get("/my-purchases")
+def my_purchases(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Buyer's purchase history — returns all purchases tied to the current user's email."""
+    purchases = (
+        db.query(CreditPurchase)
+        .join(CreditListing, CreditPurchase.listing_id == CreditListing.id)
+        .filter(CreditListing.user_id == current_user.id)
+        .order_by(CreditPurchase.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id"                  : p.id,
+            "listing_id"          : p.listing_id,
+            "buyer_name"          : p.buyer_name,
+            "buyer_email"         : p.buyer_email,
+            "quantity_tco2e"      : p.quantity_tco2e,
+            "total_inr"           : p.total_inr,
+            "platform_fee_inr"    : p.platform_fee_inr,
+            "farmer_payout_inr"   : p.farmer_payout_inr,
+            "payment_status"      : p.payment_status,
+            "certificate_id"      : p.certificate_id,
+            "paid_at"             : p.paid_at.isoformat() + "Z" if p.paid_at else None,
+            "created_at"          : p.created_at.isoformat() + "Z",
+        }
+        for p in purchases
+    ]
+
+
+@router.get("/tokens")
+def get_carbon_tokens(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return all CarbonCreditTokens minted for the current user."""
+    tokens = (
+        db.query(CarbonCreditToken)
+        .filter(CarbonCreditToken.user_id == current_user.id)
+        .order_by(CarbonCreditToken.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "token_id"       : t.token_id,
+            "project_id"     : t.project_id,
+            "amount"         : t.amount,
+            "status"         : t.status,
+            "sequence_number": t.sequence_number,
+            "token_hash"     : t.token_hash,
+            "created_at"     : t.created_at.isoformat() + "Z",
+        }
+        for t in tokens
     ]

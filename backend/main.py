@@ -26,7 +26,7 @@ from fastapi.responses import RedirectResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from .database import SessionLocal
-from .routers import auth, users, market, ai, finance, weather, news, schemes, community, plots, carbon, contracts, insurance, admin, jobs, traceability, corporate, crop_cycles, sse_analysis, translate, irrigation
+from .routers import auth, users, market, marketplace, ai, finance, weather, news, schemes, community, plots, carbon, contracts, insurance, admin, jobs, traceability, corporate, crop_cycles, sse_analysis, translate, irrigation
 from .celery_app import is_redis_available, configure_eager_fallback
 from .rate_limiter import limiter
 from .logger import scheduler_logger, api_logger
@@ -52,7 +52,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # convenience. Set CORS_ORIGINS to a comma-separated list of allowed origins
 # in production, e.g. "https://app.krishidrishti.com,https://admin.krishidrishti.com".
 _cors_env = os.getenv("CORS_ORIGINS", "*").strip()
-CORS_ORIGINS = [o.strip() for o in _cors_env.split(",") if o.strip()]
+CORS_ORIGINS = [o.strip().rstrip("/") or "*" for o in _cors_env.split(",") if o.strip()]
 
 _allow_wildcard = CORS_ORIGINS == ["*"]
 
@@ -68,6 +68,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(market.router)
+app.include_router(marketplace.router)
 app.include_router(ai.router)
 app.include_router(finance.router)
 app.include_router(weather.router)
