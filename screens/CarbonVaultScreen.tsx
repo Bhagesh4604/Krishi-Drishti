@@ -773,7 +773,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
          });
          applyPayoutAccountState(saved);
          persistVaultCache(plots, projects, saved);
-         setPayoutNotice('Payout details saved to database and synced with Admin Dashboard.');
+         setPayoutNotice('Payout details saved securely for carbon credit settlements.');
       } catch (err: any) {
          alert(err?.response?.data?.detail || 'Could not save payout details. Check your connection and try again.');
       } finally {
@@ -1841,7 +1841,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-            <p className="text-xs mt-2 text-white/70">Approved credits from the Admin Dashboard appear in your wallet immediately along with their token ID.</p>
+            <p className="text-xs mt-2 text-white/70">Once verified and approved, your issued credits and digital token ID appear in your wallet automatically.</p>
 
 
 
@@ -1957,11 +1957,11 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                           ['2', 'Field Photo', 'Upload a geotagged field photo for review (optional during quick demo).'],
+                           ['2', 'Field Photo', 'Upload a geotagged field photo for AI & verifier review.'],
 
 
 
-                           ['3', 'Admin Approval', 'Krishi-Drishti Admin reviews and clicks Approve & Issue in one step.'],
+                           ['3', 'Verifier Review', 'Our verification team reviews your submission and approves credits.'],
 
 
 
@@ -1977,7 +1977,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                     <p className="text-[10px] leading-relaxed" style={{ color: '#66766F' }}>Every enrollment, field photo, and issued carbon token is synced live between the farmer app and Admin Dashboard.</p>
+                     <p className="text-[10px] leading-relaxed" style={{ color: '#66766F' }}>Every enrollment, field photo, and issued carbon token is synced securely with the Krishi-Drishti verification team.</p>
 
 
 
@@ -1985,7 +1985,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                  <div className="rounded-2xl p-3 text-xs leading-relaxed" style={{ background: '#EAF8F2', color: '#07352A' }}>Enroll any plot below, optionally upload a field photo, and ask the Admin Dashboard to click Approve & Issue. Credits appear in your wallet immediately.</div>
+                  <div className="rounded-2xl p-3 text-xs leading-relaxed" style={{ background: '#EAF8F2', color: '#07352A' }}>Enroll your plot below and upload a geotagged field photo. AI pre-checks your photo and our verification team reviews it—approved credits appear in your wallet automatically.</div>
 
 
 
@@ -2045,7 +2045,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                               {project.status === 'Under_Review' ? 'Ready for Admin' : project.status === 'Evidence_Pending' ? 'Photo uploaded' : project.status === 'Audit_Failed' ? 'Needs update' : project.status === 'Legacy_Unverified' ? 'Pending Admin Approval' : projectStageLabel(project, project.workflow_stage || project.status)}
+                               {project.status === 'Under_Review' ? 'Under Review' : project.status === 'Evidence_Pending' ? 'Photo uploaded' : project.status === 'Audit_Failed' ? 'Needs update' : project.status === 'Legacy_Unverified' ? 'Pending Approval' : projectStageLabel(project, project.workflow_stage || project.status)}
 
 
 
@@ -2057,7 +2057,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                        <div className="rounded-xl p-3 text-xs leading-relaxed" style={{ background: '#F7FAF8', color: '#66766F' }}>Approved carbon credits and digital token certificates are credited to your wallet immediately upon Admin review.</div>
+                        <div className="rounded-xl p-3 text-xs leading-relaxed" style={{ background: '#F7FAF8', color: '#66766F' }}>Approved carbon credits and digital token certificates are credited to your wallet automatically once verified.</div>
 
 
 
@@ -2073,7 +2073,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                           <p className="mt-1 text-[10px] leading-relaxed" style={{ color: '#66766F' }}>Simple 4-step workflow: 1) Enroll plot, 2) Upload field photo, 3) Admin approves, 4) Credits added directly to your wallet.</p>
+                           <p className="mt-1 text-[10px] leading-relaxed" style={{ color: '#66766F' }}>Simple 4-step workflow: 1) Enroll plot, 2) Upload field photo, 3) Verifier approves, 4) Credits added directly to your wallet.</p>
 
 
 
@@ -2095,18 +2095,18 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
                                  note: Number(project.evidence_count || 0) > 0
                                     ? `${project.evidence_count} geotagged photo(s) submitted`
                                     : project.status === 'Farmer_Allocated'
-                                    ? 'Verified directly by Admin'
-                                    : 'Upload 1 field photo or proceed directly to admin approval',
+                                    ? 'Verified by Krishi-Drishti review team'
+                                    : 'Upload 1 field photo to submit for verifier review',
                               },
                               {
-                                 label: '3. Admin Approval',
+                                 label: '3. Verifier Approval',
                                  done: ['Verified', 'Issued', 'Allocation_Pending', 'Farmer_Allocated'].includes(project.status),
                                  current: ['Under_Review', 'Verification_Pending'].includes(project.status),
                                  note: project.status === 'Audit_Failed'
                                     ? 'Returned for correction — upload updated photo'
                                     : ['Verified', 'Issued', 'Allocation_Pending', 'Farmer_Allocated'].includes(project.status)
-                                    ? 'Approved on Admin Dashboard'
-                                    : 'Ready for 1-click Admin Approval',
+                                    ? 'Approved & credits issued'
+                                    : 'Submitted for verifier review',
                               },
                               {
                                  label: '4. Credits & Value Received',
@@ -2218,7 +2218,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                           <div className="rounded-xl p-3 text-xs" style={{ background: '#FFF8E8', color: '#765000' }}>Pending approval: open the Admin Dashboard and click Approve &amp; Issue to credit this plot.</div>
+                           <div className="rounded-xl p-3 text-xs" style={{ background: '#FFF8E8', color: '#765000' }}>Pending verifier approval: your plot submission is in the review queue. Approved credits will be added to your wallet automatically.</div>
 
 
 
@@ -2382,7 +2382,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                           {project.status === 'Under_Review' && <div className="w-full py-2.5 rounded-xl text-xs font-semibold text-center" style={{ background: '#FFF8E8', color: '#765000' }}>Submitted — Waiting for Admin Approval</div>}
+                           {project.status === 'Under_Review' && <div className="w-full py-2.5 rounded-xl text-xs font-semibold text-center" style={{ background: '#FFF8E8', color: '#765000' }}>Submitted — Waiting for Verifier Approval</div>}
 
 
 
@@ -2500,7 +2500,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
                      <div className="flex items-center justify-between gap-2">
                         <div>
                            <h4 className="text-sm font-extrabold" style={{ color: '#07352A' }}>Farmer Payout Account</h4>
-                           <p className="text-[11px]" style={{ color: '#66766F' }}>Save your UPI ID or bank account to receive carbon credit payouts (visible in Admin Dashboard).</p>
+                           <p className="text-[11px]" style={{ color: '#66766F' }}>Save your UPI ID or bank account to receive direct carbon credit payouts.</p>
                         </div>
                         <div className="flex rounded-xl p-0.5" style={{ background: '#E9EFEC' }}>
                            {(['UPI', 'Bank'] as const).map((m) => (
@@ -2583,7 +2583,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
                      </button>
                   </section>
 
-                  <div className="rounded-2xl p-4 text-xs leading-relaxed bg-white" style={{ color: '#49645A', border: '1px solid #E4ECE8' }}>View your issued carbon credits, token certificates, buyer sales, and INR payouts received via UPI or Admin settlement.</div>
+                  <div className="rounded-2xl p-4 text-xs leading-relaxed bg-white" style={{ color: '#49645A', border: '1px solid #E4ECE8' }}>View your issued carbon credits, token certificates, buyer sales, and INR payouts received via UPI or direct bank settlement.</div>
 
 
 
@@ -2639,7 +2639,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                        <p className="text-xs mt-1 px-5" style={{ color: '#66766F' }}>Once an admin approves your enrolled plot, your issued carbon credits and token certificate appear here immediately.</p>
+                        <p className="text-xs mt-1 px-5" style={{ color: '#66766F' }}>Once our verification team approves your enrolled plot, your issued carbon credits and token certificate appear here automatically.</p>
 
 
 
@@ -2898,7 +2898,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                        <p className="text-xs leading-relaxed" style={{ color: '#49645A' }}>Simple 3-step issuance: 1) Confirm enrollment, 2) Upload a geotagged field photo, and 3) Admin approves and credits your wallet.</p>
+                        <p className="text-xs leading-relaxed" style={{ color: '#49645A' }}>Simple 3-step issuance: 1) Confirm enrollment, 2) Upload a geotagged field photo, and 3) Verifier approves and credits your wallet.</p>
 
 
 

@@ -18,23 +18,33 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
   const [otp, setOtp] = useState(['', '', '', '']);
   const [step, setStep] = useState<'phone' | 'otp'>('phone');
   const [loading, setLoading] = useState(false);
+  const [authError, setAuthError] = useState('');
   const [showLangPicker, setShowLangPicker] = useState(false);
   const otpRefs = useRef<(HTMLInputElement | null)[]>([null, null, null, null]);
   const t = translations[currentLang];
+
+  const getAuthError = (err: any, fallback: string) => {
+    if (!err?.response && (err?.code === 'ERR_NETWORK' || err?.message?.includes('Network Error'))) {
+      return 'Cannot reach the server. Check your internet connection and try again.';
+    }
+    if (!err?.response && (err?.code === 'ECONNABORTED' || err?.message?.includes('timeout'))) {
+      return 'The server took too long to respond. Please try again.';
+    }
+    const detail = err?.response?.data?.detail || err?.response?.data?.message;
+    return typeof detail === 'string' ? detail : fallback;
+  };
 
   const handleSendOtp = async () => {
     if (phone.length < 10) return;
     try {
       setLoading(true);
+      setAuthError('');
       await authService.sendOtp(phone);
-      setOtp(['1', '2', '3', '4']);
-      alert('OTP Sent! Your demo verification code is 1234');
+      setOtp(['', '', '', '']);
       setStep('otp');
-      setTimeout(() => otpRefs.current[3]?.focus(), 100);
+      setTimeout(() => otpRefs.current[0]?.focus(), 100);
     } catch (err: any) {
-      console.error('Failed to send OTP:', err);
-      const detail = err?.response?.data?.detail || err?.response?.data?.message || err?.message || 'Could not reach server. Please retry.';
-      alert(`Failed to send OTP: ${detail}`);
+      setAuthError(getAuthError(err, 'Could not request a code. Please try again.'));
     } finally { setLoading(false); }
   };
 
@@ -57,12 +67,11 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
     if (code.length < 4) return;
     try {
       setLoading(true);
+      setAuthError('');
       await authService.verifyOtp(phone, code);
       onLogin();
     } catch (err: any) {
-      console.error('Invalid OTP:', err);
-      const detail = err?.response?.data?.detail || 'Invalid OTP. Use demo code: 1234 (or 0000)';
-      alert(detail);
+      setAuthError(getAuthError(err, 'Could not verify the code. Please try again.'));
     } finally { setLoading(false); }
   };
 
@@ -88,7 +97,10 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
       </div>
 
       {/* HEADER */}
-      <div className="relative z-10 flex justify-between items-center px-5 pt-8 pb-3">
+      <div
+        className="relative z-10 flex justify-between items-center px-5 pb-3"
+        style={{ paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)' }}
+      >
         <button onClick={onSkip}
           className="flex items-center gap-1 text-sm font-bold text-white/50 hover:text-white transition-colors">
           Skip
@@ -164,6 +176,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
             border: '1px solid rgba(255,255,255,0.1)',
             boxShadow: '0 20px 60px rgba(0,0,0,0.4)',
           }}>
+          {authError && <p role="alert" className="mb-4 rounded-xl border border-red-400/30 bg-red-400/10 px-3 py-2 text-xs text-red-200">{authError}</p>}
           <AnimatePresence mode="wait">
             {step === 'phone' ? (
               <motion.div key="phone" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}>
@@ -190,7 +203,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
                     inputMode="numeric"
                     maxLength={10}
                     value={phone}
-                    onChange={e => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    onChange={e => { setPhone(e.target.value.replace(/\D/g, '').slice(0, 10)); setAuthError(''); }}
                     placeholder="9876543210"
                     className="w-full pl-20 pr-4 py-3.5 rounded-2xl text-sm font-bold text-white outline-none transition-all"
                     style={{
@@ -223,7 +236,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
               </motion.div>
             ) : (
               <motion.div key="otp" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}>
-                <button onClick={() => setStep('phone')} className="flex items-center gap-1 text-xs text-white/40 mb-4 hover:text-white transition-colors">
+                <button onClick={() => { setStep('phone'); setAuthError(''); }} className="flex items-center gap-1 text-xs text-white/40 mb-4 hover:text-white transition-colors">
                   <ChevronLeft size={14} /> Back
                 </button>
 
@@ -234,13 +247,11 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      setOtp(['1', '2', '3', '4']);
-                      otpRefs.current[3]?.focus();
-                    }}
-                    className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-lg border border-emerald-500/20 active:scale-95 transition-all"
+                    disabled={loading}
+                    onClick={handleSendOtp}
+                    className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-lg border border-emerald-500/20 active:scale-95 transition-all disabled:opacity-50"
                   >
-                    Use Demo: 1234
+                    Resend OTP
                   </button>
                 </div>
 

@@ -533,6 +533,7 @@ def test_spotted_diseased_leaf_never_diagnosed_healthy(monkeypatch):
 def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
     """Twilio SMS dispatch must work via REST without twilio SDK and normalize Indian/spaced numbers."""
     import asyncio
+    import random as _random
     import requests
     import backend.routers.auth as auth_router
 
@@ -553,6 +554,7 @@ def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
     monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test_auth_token")
     monkeypatch.setenv("TWILIO_FROM_NUMBER", "+1 252 557 8172")
     monkeypatch.setattr(requests, "post", _fake_post)
+    monkeypatch.setattr(_random, "randint", lambda a, b: 8421)
 
     loop = asyncio.new_event_loop()
     try:
@@ -565,3 +567,25 @@ def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
     assert captured["data"]["To"] == "+917483159830"
     assert captured["data"]["From"] == "+12525578172"
     assert auth_router.otp_store.get("+917483159830") in captured["data"]["Body"]
+
+    # When ALLOW_DEMO_AUTH is false alongside SMS_PROVIDER=twilio, the demo code must be rejected
+    monkeypatch.setenv("ALLOW_DEMO_AUTH", "false")
+    from fastapi import HTTPException
+    from backend.database import SessionLocal
+    db = SessionLocal()
+    try:
+        loop2 = asyncio.new_event_loop()
+        try:
+            import pytest as _pytest
+            with _pytest.raises(HTTPException) as exc:
+                loop2.run_until_complete(
+                    auth_router.verify_otp(
+                        auth_router.OTPVerifyRequest(phone="7483159830", otp=auth_router._DEMO_CODE_PRIMARY),
+                        db=db,
+                    )
+                )
+            assert exc.value.status_code == 400
+        finally:
+            loop2.close()
+    finally:
+        db.close()

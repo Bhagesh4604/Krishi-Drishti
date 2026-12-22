@@ -27,7 +27,9 @@ services:
 
       # Access token lifetime in minutes. Default: 60.
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
-        value: "60"
+        value: "60"
+      - key: ALLOW_DEMO_AUTH
+        value: "false"
 
       # ── AI / ML ──────────────────────────────────────────────────────────
       - key: GEMINI_API_KEY
