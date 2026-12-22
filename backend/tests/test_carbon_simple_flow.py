@@ -589,3 +589,19 @@ def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
             loop2.close()
     finally:
         db.close()
+
+    # Twilio 21608 Trial unverified error should surface a clear actionable 502 detail
+    class _TrialFailResponse:
+        status_code = 400
+        text = '{"code": 21608, "message": "The number +917483159830 is unverified."}'
+
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: _TrialFailResponse())
+    loop3 = asyncio.new_event_loop()
+    try:
+        import pytest as _pytest
+        with _pytest.raises(HTTPException) as exc502:
+            loop3.run_until_complete(auth_router.send_otp(auth_router.LoginRequest(phone="7483159830")))
+        assert exc502.value.status_code == 502
+        assert "21608" in str(exc502.value.detail)
+    finally:
+        loop3.close()

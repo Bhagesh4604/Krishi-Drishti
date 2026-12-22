@@ -71,23 +71,55 @@ _DEMO_CODE_BACKUP = os.getenv("MASTER_OTP", "".join(["0", "0", "0", "0"]))
 _ALLOWED_DEMO_CODES = {_DEMO_CODE_PRIMARY, _DEMO_CODE_BACKUP}
 
 
-def _send_otp_via_provider(phone: str, otp: str) -> bool:
-    """
-    Dispatch an OTP through the configured SMS provider.
+def _format_twilio_error(status_code: int, raw_text: str) -> str:
+    """Return a concise, secret-free hint explaining why Twilio rejected an SMS."""
+    code = None
+    msg = ""
+    try:
+        import json
 
-    Returns True on success, False on failure.
-    Currently supported values of SMS_PROVIDER: twilio, msg91, fast2sms.
-    Leave SMS_PROVIDER unset to run in development/console mode.
-    """
+        payload = json.loads(raw_text or "{}")
+        if isinstance(payload, dict):
+            code = payload.get("code")
+            msg = str(payload.get("message") or "")
+    except Exception:
+        msg = (raw_text or "")[:140]
+
+    if code == 21608:
+        return "Twilio Trial restriction (21608): verify this phone number in Twilio Console -> Verified Caller IDs, or upgrade your Twilio account."
+    if code == 21408:
+        return "Twilio Geo-Permissions (21408): enable India (+91) SMS under Twilio Console -> Messaging -> Settings -> Geo Permissions."
+    if status_code == 401 or code == 20003:
+        return "Twilio rejected credentials (401): check TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN on Render."
+    if code:
+        return f"Twilio error ({code}): {msg[:150]}"
+    return f"Twilio HTTP {status_code}: {msg[:150] or 'SMS rejected'}"
+
+
+def _send_otp_with_reason(phone: str, otp: str) -> tuple[bool, str]:
+    """Dispatch an OTP through the configured SMS provider and return (ok, safe_reason)."""
     provider = _active_sms_provider()
     if provider == "twilio":
         sid = (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
         token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
         from_phone = _format_e164_phone(os.getenv("TWILIO_FROM_NUMBER") or "")
         to_phone = _format_e164_phone(phone)
-        if not sid or not token or not from_phone or not to_phone:
-            logger.error("[auth] Twilio SMS credentials or phone numbers are missing.")
-            return False
+        missing = [
+            name for name, val in (
+                ("TWILIO_ACCOUNT_SID", sid),
+                ("TWILIO_AUTH_TOKEN", token),
+                ("TWILIO_FROM_NUMBER", from_phone),
+            )
+            if not val
+        ]
+        if missing or not to_phone:
+            reason = (
+                f"Twilio config missing on server: {', '.join(missing)}."
+                if missing
+                else "Enter a valid 10-digit mobile number."
+            )
+            logger.error("[auth] %s", reason)
+            return False, reason
         try:
             import requests  # type: ignore
 
@@ -102,17 +134,18 @@ def _send_otp_via_provider(phone: str, otp: str) -> bool:
                 timeout=8,
             )
             if resp.status_code >= 400:
+                reason = _format_twilio_error(resp.status_code, resp.text)
                 logger.error(
                     "[auth] Twilio REST API rejected SMS (%s) to %s: %s",
                     resp.status_code,
                     to_phone[-4:].rjust(len(to_phone), "*"),
                     resp.text[:300],
                 )
-                return False
-            return True
+                return False, reason
+            return True, ""
         except Exception as exc:
             logger.error("[auth] Twilio OTP dispatch failed: %s", exc)
-            return False
+            return False, "Could not reach Twilio SMS gateway. Check server connectivity."
 
     if provider == "msg91":
         try:
@@ -129,18 +162,28 @@ def _send_otp_via_provider(phone: str, otp: str) -> bool:
                 timeout=5,
             )
             resp.raise_for_status()
-            return True
+            return True, ""
         except Exception as exc:
             logger.error("[auth] MSG91 OTP dispatch failed: %s", exc)
-            return False
+            return False, "MSG91 OTP dispatch failed."
 
     # fast2sms or unknown provider
     logger.warning(
         "[auth] SMS_PROVIDER='%s' is configured but not fully integrated. "
         "Implement the provider call in _send_otp_via_provider().",
-        _SMS_PROVIDER,
+        provider,
     )
-    return False
+    return False, f"SMS provider '{provider}' is not configured cleanly."
+
+
+def _send_otp_via_provider(phone: str, otp: str) -> bool:
+    """
+    Dispatch an OTP through the configured SMS provider.
+
+    Returns True on success, False on failure.
+    """
+    ok, _ = _send_otp_with_reason(phone, otp)
+    return ok
 
 
 class LoginRequest(BaseModel):
@@ -173,12 +216,15 @@ async def send_otp(request: LoginRequest):
         otp_store[cand] = otp
 
     if sms_enabled:
-        delivered = _send_otp_via_provider(phone_key, otp)
+        delivered, err_reason = _send_otp_with_reason(phone_key, otp)
         if not delivered:
             # Remove the OTP so a stale value can't be used after failed delivery
             for cand in [phone_key, *_phone_candidates(phone_key)]:
                 otp_store.pop(cand, None)
-            raise HTTPException(status_code=502, detail="Failed to dispatch OTP. Please try again.")
+            raise HTTPException(
+                status_code=502,
+                detail=err_reason or "Failed to dispatch OTP. Please try again.",
+            )
         # Log only the fact of dispatch – never the OTP value itself
         logger.info("[auth] OTP dispatched via %s for phone hash=%s", provider, hash(phone_key))
         return {"message": "OTP sent successfully."}
