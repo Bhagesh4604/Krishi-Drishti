@@ -632,3 +632,33 @@ def test_gemini_client_handles_vertex_express_and_ai_studio_keys(monkeypatch):
     assert info_std == {"gemini_configured": True, "gemini_mode": "ai_studio"}
     c2 = build_genai_client(genai_mod=_FakeGenai)
     assert "vertexai" not in calls[-1]
+
+
+def test_ai_status_endpoint_reports_non_secret_probe(isolated_client, monkeypatch):
+    """GET /api/ai/status must redact keys if Gemini fails and never crash."""
+    import backend.routers.ai as ai_router
+    from types import SimpleNamespace
+
+    client = isolated_client["client"]
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyFakeAiStudioKey12345678901234567")
+
+    class _FailModel:
+        def generate_content(self, _):
+            raise RuntimeError("400 API key expired for AIzaSyFakeAiStudioKey12345678901234567")
+
+    monkeypatch.setattr(ai_router, "_get_gemini_model", lambda: _FailModel())
+    res_fail = client.get("/api/ai/status")
+    assert res_fail.status_code == 200
+    body_fail = res_fail.json()
+    assert body_fail["probe_ok"] is False
+    assert "AIzaSyFake" not in body_fail["probe_error"]
+    assert "[REDACTED_KEY]" in body_fail["probe_error"]
+
+    class _OkModel:
+        def generate_content(self, _):
+            return SimpleNamespace(text="OK")
+
+    monkeypatch.setattr(ai_router, "_get_gemini_model", lambda: _OkModel())
+    res_ok = client.get("/api/ai/status")
+    assert res_ok.status_code == 200
+    assert res_ok.json()["probe_ok"] is True

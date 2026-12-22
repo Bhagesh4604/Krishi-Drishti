@@ -17,7 +17,7 @@ import re as _re
 from ..database import get_db
 from ..models import ChatMessage, User, StressReport
 from ..dependencies import get_current_user, get_current_user_optional
-from ..services.gemini_client import build_genai_client, get_gemini_api_key
+from ..services.gemini_client import build_genai_client, get_gemini_api_key, get_gemini_mode_info
 from ..services.satellite import get_real_satellite_data
 from ..services.rag_indexer import get_rag_engine
 from ..services.weather_fetcher import get_bioclimatic_data
@@ -76,6 +76,44 @@ def _get_gemini_model():
     if genai is None:
         return None
     return GeminiWrapper()
+
+
+@router.get("/status")
+async def ai_status():
+    """Live non-secret diagnostic endpoint to confirm which Gemini backend mode works."""
+    import asyncio
+
+    info = get_gemini_mode_info()
+    local_primary = _use_local_model()
+    if not info["gemini_configured"] or genai is None:
+        return {
+            **info,
+            "local_disease_primary": local_primary,
+            "probe_ok": False,
+            "probe_error": "GEMINI_API_KEY missing or google-genai unavailable.",
+        }
+
+    model = _get_gemini_model()
+    loop = asyncio.get_running_loop()
+    try:
+        resp = await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: model.generate_content("Reply with OK.")),
+            timeout=8.0,
+        )
+        return {
+            **info,
+            "local_disease_primary": local_primary,
+            "probe_ok": bool(getattr(resp, "text", None)),
+            "probe_error": None,
+        }
+    except Exception as exc:
+        err_msg = _re.sub(r"(AIza|AQ\.)[A-Za-z0-9._-]+", "[REDACTED_KEY]", str(exc))
+        return {
+            **info,
+            "local_disease_primary": local_primary,
+            "probe_ok": False,
+            "probe_error": f"{type(exc).__name__}: {err_msg[:220]}",
+        }
 
 
 class StressAnalysisRequest(BaseModel):
