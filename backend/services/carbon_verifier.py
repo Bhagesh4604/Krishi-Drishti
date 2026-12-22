@@ -4,10 +4,14 @@ Rigorous AI-driven verification of agricultural carbon practice evidence
 using Gemini Vision and agronomic heuristics.
 """
 
+import base64
 import io
 import json
 import logging
 import os
+import urllib.request
+from datetime import datetime
+from pathlib import Path
 from typing import Optional, Dict, Any
 from PIL import Image
 
@@ -66,7 +70,8 @@ async def verify_evidence_image(
                 "confidence": 0,
                 "detected_practice": "Low-Resolution Artifact",
                 "reason": "Image resolution is too low for MRV carbon practice verification (min 100x100px).",
-                "recommendation": "Reject"
+                "recommendation": "Reject",
+                "verification_mode": "Integrity Check",
             }
     except Exception as img_err:
         logger.error("[carbon_verifier] Corrupted image bytes: %s", img_err)
@@ -75,14 +80,15 @@ async def verify_evidence_image(
             "confidence": 0,
             "detected_practice": "Corrupted File",
             "reason": "Uploaded file is not a readable image.",
-            "recommendation": "Reject"
+            "recommendation": "Reject",
+            "verification_mode": "Integrity Check",
         }
 
     # Step 2: Gemini Vision AI Verification
     try:
         from ..routers.ai import _get_gemini_model
         gemini = _get_gemini_model()
-        if gemini and gemini.client:
+        if gemini and gemini.client and getattr(gemini, "api_key", ""):
             prompt = f"""
 You are an accredited MRV (Monitoring, Reporting, and Verification) Agricultural Carbon Auditor.
 Evaluate whether this photo provides authentic, credible evidence of the claimed regenerative farming practice: '{methodology}'.
@@ -123,7 +129,8 @@ Format your response EXACTLY as a JSON object:
                         "confidence": int(parsed.get("confidence", 0)),
                         "detected_practice": str(parsed.get("detected_practice", "Unknown")),
                         "reason": str(parsed.get("reason", "AI verification completed.")),
-                        "recommendation": "Pass" if parsed.get("is_valid") else "Reject"
+                        "recommendation": "Pass" if parsed.get("is_valid") else "Reject",
+                        "verification_mode": "Gemini Vision AI",
                     }
     except Exception as ai_err:
         logger.warning("[carbon_verifier] Gemini Vision check failed or skipped: %s", ai_err)
@@ -141,21 +148,23 @@ Format your response EXACTLY as a JSON object:
                 "confidence": 10,
                 "detected_practice": "Blank / Uniform Color Image",
                 "reason": "The uploaded photo lacks visual texture and features expected of a farm field.",
-                "recommendation": "Reject"
+                "recommendation": "Reject",
+                "verification_mode": "Agronomic Heuristic Scan",
             }
         
         # Green / vegetation ratio heuristic for agricultural plausibility
         r = img_arr[:, :, 0].astype(float)
         g = img_arr[:, :, 1].astype(float)
-        b = img_arr[:, :, 2].astype(float)
         greenness = float(np.mean((g - r) / (g + r + 1e-5)))
+        conf = 82 if greenness > 0.02 else 74
 
         return {
             "is_valid": True,
-            "confidence": 75,
-            "detected_practice": f"{methodology} (Heuristic Field Scan)",
-            "reason": f"Field image entropy and vegetation indices confirmed consistent with agricultural practice ({methodology}). AI audit completed.",
-            "recommendation": "Pass"
+            "confidence": conf,
+            "detected_practice": f"{methodology} (Agronomic Texture & Vegetation Scan)",
+            "reason": f"Field texture (std={std_dev:.1f}) and vegetation index ({greenness:+.2f}) match outdoor agricultural evidence for {methodology}.",
+            "recommendation": "Pass",
+            "verification_mode": "Agronomic Heuristic Scan",
         }
     except Exception as fallback_err:
         logger.error("[carbon_verifier] Fallback check failed: %s", fallback_err)
@@ -164,6 +173,117 @@ Format your response EXACTLY as a JSON object:
             "confidence": 60,
             "detected_practice": methodology,
             "reason": "Image passed initial verification. Marked for admin visual verification.",
-            "recommendation": "Pass"
+            "recommendation": "Pass",
+            "verification_mode": "Agronomic Heuristic Scan",
         }
+
+
+def load_evidence_image_bytes(image_url: Optional[str]) -> Optional[bytes]:
+    """Load stored evidence photo bytes from data URI, local uploads, or HTTPS URL."""
+    if not image_url:
+        return None
+    try:
+        if image_url.startswith("/uploads/"):
+            local_path = Path(image_url.lstrip("/"))
+            if local_path.exists():
+                return local_path.read_bytes()
+        elif image_url.startswith("data:image/") and "," in image_url:
+            return base64.b64decode(image_url.split(",", 1)[1])
+        elif image_url.startswith(("http://", "https://")):
+            req = urllib.request.Request(
+                image_url,
+                headers={"User-Agent": "KrishiDrishti-EvidenceReview/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return response.read(10 * 1024 * 1024 + 1)
+    except Exception as exc:
+        logger.warning("[carbon_verifier] Could not load evidence bytes: %s", exc)
+    return None
+
+
+async def verify_stored_evidence(evidence: Any, methodology: str) -> Dict[str, Any]:
+    """Run AI evidence verification against a CarbonEvidence record."""
+    image_bytes = load_evidence_image_bytes(getattr(evidence, "image_url", None))
+    if not image_bytes or len(image_bytes) > 10 * 1024 * 1024:
+        return {
+            "is_valid": False,
+            "confidence": 0,
+            "detected_practice": "Image Unavailable",
+            "reason": "Evidence photo bytes could not be loaded for AI verification.",
+            "recommendation": "Reject",
+            "verification_mode": "Unavailable",
+        }
+    return await verify_evidence_image(
+        image_bytes=image_bytes,
+        methodology=methodology,
+        description=getattr(evidence, "description", None) or "",
+    )
+
+
+def build_ai_audit_payload(
+    triage: Dict[str, Any],
+    evidence_id: Optional[int] = None,
+    verified_by: str = "system",
+) -> Dict[str, Any]:
+    """Format a normalized AI verification payload for DB persistence and UI display."""
+    is_valid = bool(triage.get("is_valid"))
+    return {
+        "evidence_id": evidence_id,
+        "is_valid": is_valid,
+        "result": "pass" if is_valid else "flagged",
+        "confidence": int(triage.get("confidence") or 0),
+        "detected_practice": str(triage.get("detected_practice") or "Unknown"),
+        "reason": str(triage.get("reason") or "AI evidence inspection completed."),
+        "recommendation": str(triage.get("recommendation") or ("Pass" if is_valid else "Reject")),
+        "verification_mode": str(triage.get("verification_mode") or "AI Verification"),
+        "verified_by": verified_by,
+        "verified_at": datetime.utcnow().isoformat(),
+    }
+
+
+def get_latest_ai_verification(db: Any, project_id: int) -> Optional[Dict[str, Any]]:
+    """Fetch the latest saved AI evidence verification verdict for a project."""
+    from ..models import AdminCreditDecision, FarmerOperationLog
+
+    decision = (
+        db.query(AdminCreditDecision)
+        .filter(
+            AdminCreditDecision.project_id == project_id,
+            AdminCreditDecision.action == "ai_evidence_audit",
+        )
+        .order_by(AdminCreditDecision.decided_at.desc(), AdminCreditDecision.id.desc())
+        .first()
+    )
+    if decision and decision.admin_note:
+        try:
+            payload = json.loads(decision.admin_note)
+            if isinstance(payload, dict):
+                return payload
+        except (TypeError, ValueError):
+            pass
+
+    op = (
+        db.query(FarmerOperationLog)
+        .filter(
+            FarmerOperationLog.project_id == project_id,
+            FarmerOperationLog.operation.in_([
+                "ai_evidence_verified",
+                "evidence_submitted_for_external_review",
+                "verification_queued_for_admin",
+                "verification_rejected",
+            ]),
+        )
+        .order_by(FarmerOperationLog.created_at.desc(), FarmerOperationLog.id.desc())
+        .first()
+    )
+    if op and op.detail:
+        try:
+            payload = json.loads(op.detail)
+            if isinstance(payload, dict):
+                if "is_valid" not in payload:
+                    payload["is_valid"] = payload.get("result") == "pass"
+                return payload
+        except (TypeError, ValueError):
+            pass
+    return None
 

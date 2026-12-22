@@ -122,7 +122,18 @@ def test_simple_carbon_flow_enroll_upload_quick_issue_and_wallet(isolated_client
 
     ver_res = client.post(f"/api/carbon/{project_id}/verify", headers=farmer_headers)
     assert ver_res.status_code == 200, ver_res.text
-    assert ver_res.json()["status"] == "Under_Review"
+    ver_body = ver_res.json()
+    assert ver_body["status"] == "Under_Review"
+    assert "ai_verification" in ver_body
+    assert ver_body["ai_verification"]["reason"]
+
+    # Admin can also trigger AI evidence verification directly on stored evidence
+    ai_admin_res = client.post(f"/api/admin/carbon/{project_id}/ai-verify", headers=admin_headers)
+    assert ai_admin_res.status_code == 200, ai_admin_res.text
+    ai_admin_body = ai_admin_res.json()
+    assert ai_admin_body["evidence_id"] == up_res.json()["evidence_id"]
+    assert "confidence" in ai_admin_body
+    assert ai_admin_body["detected_practice"]
 
     # Query-param token without Bearer header must still be rejected
     bad_admin = client.post(
@@ -174,6 +185,8 @@ def test_simple_carbon_flow_enroll_upload_quick_issue_and_wallet(isolated_client
     detail_proj = next(p for p in detail_res.json()["projects"] if p["id"] == project_id)
     assert detail_proj["evidence_count"] == 1
     assert detail_proj["evidence"][0]["image_url"] == up_res.json()["image_url"]
+    assert q_proj["ai_verification"] is not None
+    assert detail_proj["ai_verification"] is not None
 
     # 5. Farmer sells 5.0 tCO2e directly via Marketplace quick-sell and receives INR payout
     sell_res = client.post(

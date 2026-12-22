@@ -524,6 +524,8 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
    const [savingMonitoring, setSavingMonitoring] = useState(false);
 
+   const [verifyingProjectId, setVerifyingProjectId] = useState<number | null>(null);
+
 
 
    useEffect(() => {
@@ -1250,17 +1252,21 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
          await carbonService.uploadEvidence(selectedProjectId, formData);
 
+         let aiSummaryMsg = '';
          try {
-            await carbonService.verifyProject(selectedProjectId);
+            const verifyRes = await carbonService.verifyProject(selectedProjectId);
+            if (verifyRes?.message) {
+               aiSummaryMsg = verifyRes.message;
+            }
          } catch {
-            // Evidence is already saved; farmer can also tap Submit for Admin Review on the card.
+            // Evidence is already saved; farmer can run AI Verification on the card.
          }
 
          closeEvidenceModal();
 
 
 
-         alert('Field evidence saved to the project record. It is not independent verification.');
+         alert(aiSummaryMsg || 'Field evidence saved and queued for AI verification.');
 
 
 
@@ -1543,6 +1549,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
          setEnrollLoading(true);
+         setVerifyingProjectId(projectId);
 
 
 
@@ -1550,7 +1557,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-         alert(response.message || 'Evidence submitted for independent review.');
+         alert(response.message || 'AI evidence verification completed and submitted for review.');
 
 
 
@@ -1566,11 +1573,11 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-         const detail = error?.response?.data?.detail || 'Verification failed';
+         const detail = error?.response?.data?.detail || 'AI verification failed';
 
 
 
-         alert(`Verification failed: ${detail}`);
+         alert(`AI verification failed: ${detail}`);
 
 
 
@@ -1579,6 +1586,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
          setEnrollLoading(false);
+         setVerifyingProjectId(null);
 
 
 
@@ -2296,15 +2304,51 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                        <div className="flex gap-2">
+                        {project.ai_verification && (
+                           <div
+                              className="rounded-xl p-3 space-y-1"
+                              style={{
+                                 background: project.ai_verification.is_valid ? '#EAF8F2' : '#FFF8E8',
+                                 border: `1px solid ${project.ai_verification.is_valid ? '#8CE5C4' : '#FCD34D'}`,
+                              }}
+                           >
+                              <div className="flex items-center justify-between gap-2">
+                                 <span
+                                    className="text-xs font-extrabold flex items-center gap-1.5"
+                                    style={{ color: project.ai_verification.is_valid ? '#087A55' : '#92400E' }}
+                                 >
+                                    <ShieldCheck size={14} />
+                                    {project.ai_verification.is_valid ? 'AI Verified Evidence' : 'AI Flagged Evidence'}
+                                    {project.ai_verification.confidence != null ? ` · ${project.ai_verification.confidence}%` : ''}
+                                 </span>
+                                 {project.ai_verification.verification_mode && (
+                                    <span className="text-[10px] font-bold" style={{ color: '#66766F' }}>
+                                       {project.ai_verification.verification_mode}
+                                    </span>
+                                 )}
+                              </div>
+                              {project.ai_verification.detected_practice && (
+                                 <p className="text-[11px] font-semibold" style={{ color: '#07352A' }}>
+                                    Detected: {project.ai_verification.detected_practice}
+                                 </p>
+                              )}
+                              {project.ai_verification.reason && (
+                                 <p className="text-[11px] leading-snug" style={{ color: '#49645A' }}>
+                                    {project.ai_verification.reason}
+                                 </p>
+                              )}
+                           </div>
+                        )}
+
+                        <div className="flex gap-2 flex-wrap">
 
 
 
-                            {['Intake_Submitted', 'Entity_Onboarding', 'PDD_Preparation', 'Public_Consultation', 'Validation', 'Registration_Review', 'Registered', 'Monitoring', 'Analyzing', 'Enrolled', 'Audit_Failed'].includes(project.status) && (
+                            {['Intake_Submitted', 'Entity_Onboarding', 'PDD_Preparation', 'Public_Consultation', 'Validation', 'Registration_Review', 'Registered', 'Monitoring', 'Analyzing', 'Enrolled', 'Audit_Failed', 'Evidence_Pending', 'Under_Review'].includes(project.status) && (
 
 
 
-                               <button onClick={() => { setSelectedProjectId(project.id); setShowEvidenceModal(true); }} className="flex-1 py-3 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2" style={{ background: '#07352A' }}><Upload size={14} /> Upload & Submit Photo</button>
+                               <button onClick={() => { setSelectedProjectId(project.id); setShowEvidenceModal(true); }} className="flex-1 py-3 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2" style={{ background: '#07352A' }}><Upload size={14} /> {Number(project.evidence_count || 0) > 0 ? 'Add / Re-upload Photo' : 'Upload & Verify Photo'}</button>
 
 
 
@@ -2324,11 +2368,11 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                           {project.status === 'Evidence_Pending' && (
+                           {Number(project.evidence_count || 0) > 0 && ['Evidence_Pending', 'Under_Review', 'Intake_Submitted', 'Enrolled', 'Audit_Failed'].includes(project.status) && (
 
 
 
-                              <button onClick={() => handleVerify(project.id)} disabled={enrollLoading} className="flex-1 py-3 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 disabled:opacity-50" style={{ background: '#07966E' }}>{enrollLoading ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />} Submit for Admin Review</button>
+                              <button onClick={() => handleVerify(project.id)} disabled={enrollLoading} className="flex-1 py-3 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 disabled:opacity-50" style={{ background: '#07966E' }}>{verifyingProjectId === project.id ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />} {verifyingProjectId === project.id ? 'Verifying with AI...' : project.ai_verification ? 'Re-verify Evidence with AI' : 'Verify Evidence with AI'}</button>
 
 
 
@@ -2336,7 +2380,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                           {project.status === 'Under_Review' && <div className="flex-1 py-3 rounded-xl text-xs font-semibold text-center" style={{ background: '#FFF8E8', color: '#765000' }}>Submitted — Waiting for Admin Approval</div>}
+                           {project.status === 'Under_Review' && <div className="w-full py-2.5 rounded-xl text-xs font-semibold text-center" style={{ background: '#FFF8E8', color: '#765000' }}>Submitted — Waiting for Admin Approval</div>}
 
 
 

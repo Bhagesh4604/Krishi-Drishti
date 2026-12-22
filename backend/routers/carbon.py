@@ -28,7 +28,15 @@ from ..services.earth_engine import earth_engine_service
 
 from ..services.upload_service import upload_evidence_photo, is_configured as cloudinary_ready
 
-from ..services.carbon_verifier import verify_evidence_image
+from ..services.carbon_verifier import (
+
+    build_ai_audit_payload,
+
+    get_latest_ai_verification,
+
+    verify_stored_evidence,
+
+)
 
 import urllib.request
 
@@ -201,6 +209,8 @@ class ProjectResponse(BaseModel):
     transfers: List[Dict[str, Any]]
 
     evidence_count: int
+
+    ai_verification: Optional[Dict[str, Any]] = None
 
     class Config:
 
@@ -877,6 +887,8 @@ def _project_response(project: CarbonProject, db: Session) -> ProjectResponse:
         transfers=transfers,
 
         evidence_count=len(project.evidence),
+
+        ai_verification=get_latest_ai_verification(db, project.id),
 
     )
 
@@ -2541,85 +2553,36 @@ async def trigger_verification(
 
         raise HTTPException(status_code=404, detail="Project not found")
 
-    if project.status not in {"Evidence_Pending", "Intake_Submitted", "Enrolled", "Monitoring", "Registered", "Audit_Failed"}:
+    if project.status not in {"Evidence_Pending", "Under_Review", "Intake_Submitted", "Enrolled", "Monitoring", "Registered", "Audit_Failed"}:
 
-        raise HTTPException(status_code=400, detail="Upload plot evidence before submitting it for review.")
+        raise HTTPException(status_code=400, detail="Upload plot evidence before running AI verification.")
 
-    evidence_items = list(project.evidence or [])
+    evidence_items = sorted(list(project.evidence or []), key=lambda item: item.id)
 
     if not evidence_items or any(not item.image_url for item in evidence_items):
 
-        raise HTTPException(status_code=400, detail="At least one retained field photo is required for review.")
+        raise HTTPException(status_code=400, detail="At least one retained field photo is required for verification.")
 
     latest = evidence_items[-1]
 
-    image_bytes = None
+    triage = await verify_stored_evidence(latest, project.methodology)
 
-    try:
+    audit_payload = build_ai_audit_payload(
+        triage,
+        evidence_id=latest.id,
+        verified_by="farmer_ai_check",
+    )
 
-        if latest.image_url and latest.image_url.startswith("/uploads/"):
-
-            local_path = Path(latest.image_url.lstrip("/"))
-
-            if local_path.exists():
-
-                image_bytes = local_path.read_bytes()
-
-        elif latest.image_url and latest.image_url.startswith("data:image/") and "," in latest.image_url:
-
-            image_bytes = base64.b64decode(latest.image_url.split(",", 1)[1])
-
-        elif latest.image_url and latest.image_url.startswith(("http://", "https://")):
-
-            req = urllib.request.Request(latest.image_url, headers={"User-Agent": "KrishiDrishti-EvidenceReview/1.0"})
-
-            with urllib.request.urlopen(req, timeout=10) as response:
-
-                image_bytes = response.read(10 * 1024 * 1024 + 1)
-
-    except Exception as exc:
-
-        logger.warning("[carbon intake] Evidence image unavailable for triage: %s", exc)
-
-    triage = {"status": "unavailable", "reason": "No automated image assessment was available."}
-
-    if image_bytes and len(image_bytes) <= 10 * 1024 * 1024:
-
-        try:
-
-            triage = await verify_evidence_image(
-
-                image_bytes=image_bytes,
-
-                methodology=project.methodology,
-
-                description=latest.description or "",
-
-            )
-
-        except Exception as exc:
-
-            logger.warning("[carbon intake] AI triage failed: %s", exc)
-
-            triage = {"status": "unavailable", "reason": "Automated image assessment failed."}
-
-    triage_summary = {
-
-        "result": "pass" if triage.get("is_valid") else "flagged_or_unavailable",
-
-        "confidence": triage.get("confidence"),
-
-        "detected_practice": triage.get("detected_practice"),
-
-        "reason": triage.get("reason"),
-
-        "is_independent_verification": False,
-
-    }
-
-    latest.verified = False
+    latest.verified = audit_payload["is_valid"]
 
     project.status = "Under_Review"
+
+    db.add(AdminCreditDecision(
+        project_id=project.id,
+        action="ai_evidence_audit",
+        credits_issued=0.0,
+        admin_note=json.dumps(audit_payload),
+    ))
 
     db.add(FarmerOperationLog(
 
@@ -2631,19 +2594,41 @@ async def trigger_verification(
 
         operation="evidence_submitted_for_external_review",
 
-        detail=json.dumps(triage_summary),
+        detail=json.dumps(audit_payload),
 
     ))
 
     db.commit()
 
+    verdict_prefix = "AI Verification Passed" if audit_payload["is_valid"] else "AI Verification Flagged"
+
     return {
 
         "status": "Under_Review",
 
-        "ai_triage": triage_summary,
+        "is_valid": audit_payload["is_valid"],
 
-        "message": "Evidence added to the project review queue. Independent verification and external registry submission are separate steps; AI triage does not issue credits.",
+        "confidence": audit_payload["confidence"],
+
+        "detected_practice": audit_payload["detected_practice"],
+
+        "reason": audit_payload["reason"],
+
+        "recommendation": audit_payload["recommendation"],
+
+        "verification_mode": audit_payload["verification_mode"],
+
+        "ai_triage": audit_payload,
+
+        "ai_verification": audit_payload,
+
+        "message": (
+
+            f"{verdict_prefix} ({audit_payload['confidence']}% • {audit_payload['detected_practice']}): "
+
+            f"{audit_payload['reason']}"
+
+        ),
 
     }
 

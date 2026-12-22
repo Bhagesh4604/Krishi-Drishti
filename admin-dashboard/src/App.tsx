@@ -78,6 +78,19 @@ interface Farmer {
   payout_account?: PayoutAccount | null; status?: string;
 }
 
+interface AiVerificationResult {
+  evidence_id?: number | null;
+  is_valid?: boolean;
+  result?: string;
+  confidence?: number;
+  detected_practice?: string;
+  reason?: string;
+  recommendation?: string;
+  verification_mode?: string;
+  verified_by?: string;
+  verified_at?: string;
+}
+
 interface EvidenceItem {
   id: number;
   description?: string;
@@ -125,6 +138,7 @@ interface CarbonProject {
   }>;
   evidence_count?: number;
   evidence?: EvidenceItem[];
+  ai_verification?: AiVerificationResult | null;
   registry_issuance_reference?: string | null;
   token_id?: string | null;
 }
@@ -413,6 +427,41 @@ const EvidenceLightbox = ({
         </motion.div>
       </motion.div>
     </AnimatePresence>
+  );
+};
+
+const AiVerificationBadge = ({ verdict }: { verdict?: AiVerificationResult | null }) => {
+  if (!verdict) return null;
+  const passed = Boolean(verdict.is_valid);
+  const accent = passed ? '#00ff87' : '#fbbf24';
+  return (
+    <div
+      style={{
+        marginTop: 10,
+        padding: '10px 12px',
+        borderRadius: 12,
+        background: passed ? 'rgba(0,255,135,0.08)' : 'rgba(251,191,36,0.08)',
+        border: `1px solid ${passed ? 'rgba(0,255,135,0.28)' : 'rgba(251,191,36,0.32)'}`,
+        fontSize: 12,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', color: accent, fontWeight: 800 }}>
+        <ShieldCheck size={14} />
+        <span>{passed ? 'AI Verified Evidence' : 'AI Flagged Evidence'}</span>
+        {verdict.confidence != null && <span>• {verdict.confidence}% confidence</span>}
+        {verdict.detected_practice && <span style={{ color: '#e5e7eb', fontWeight: 700 }}>• {verdict.detected_practice}</span>}
+        {verdict.verification_mode && (
+          <span style={{ fontSize: 10, color: '#9ca3af', fontWeight: 700, marginLeft: 'auto' }}>
+            {verdict.verification_mode}
+          </span>
+        )}
+      </div>
+      {verdict.reason && (
+        <div style={{ marginTop: 4, color: '#d1d5db', fontSize: 12, lineHeight: 1.4 }}>
+          {verdict.reason}
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -884,6 +933,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
   const [methodInputs, setMethodInputs] = useState<Record<number, string>>({});
   const [refInputs, setRefInputs] = useState<Record<number, string>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [verifyingId, setVerifyingId] = useState<number | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'with_evidence' | 'pending' | 'issued' | 'settled'>('all');
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -924,6 +974,24 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
       setActionError(describeAdminApiError(e).message);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const verifyWithAi = async (p: CarbonProject, evidenceId?: number) => {
+    setVerifyingId(p.project_id);
+    setActionBanner(null);
+    setActionError(null);
+    try {
+      const url = evidenceId
+        ? `${API_BASE}/admin/carbon/${p.project_id}/ai-verify?evidence_id=${evidenceId}`
+        : `${API_BASE}/admin/carbon/${p.project_id}/ai-verify`;
+      const res = await axios.post(url, {}, { headers: getAdminHeaders(), timeout: 65000 });
+      setActionBanner(res.data.message || 'AI evidence verification completed.');
+      refetch();
+    } catch (e: any) {
+      setActionError(describeAdminApiError(e).message);
+    } finally {
+      setVerifyingId(null);
     }
   };
 
@@ -1069,6 +1137,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                     </span>
                   )}
                 </div>
+                <AiVerificationBadge verdict={p.ai_verification} />
                 <EvidenceStrip evidence={p.evidence} onInspect={setLightboxItem} />
                 {latestPayout && (
                   <div style={{ marginTop: 10, padding: '8px 12px', borderRadius: 10, background: 'rgba(255,217,61,0.07)', border: '1px solid rgba(255,217,61,0.2)', fontSize: 12, color: '#fde68a', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
@@ -1093,6 +1162,25 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                     />
                     <span style={{ fontSize: 11, color: '#9ca3af', fontWeight: 700 }}>tCO₂e</span>
                   </div>
+                  {(p.evidence?.length || p.evidence_count || 0) > 0 && (
+                    <button
+                      disabled={verifyingId === p.project_id || busyId === p.project_id}
+                      onClick={() => verifyWithAi(p, p.evidence?.[0]?.id)}
+                      style={{
+                        padding: '10px 16px',
+                        background: 'rgba(168,85,247,0.16)',
+                        border: '1px solid rgba(168,85,247,0.45)',
+                        borderRadius: 12,
+                        color: '#d8b4fe',
+                        cursor: 'pointer',
+                        fontWeight: 800,
+                        fontSize: 13,
+                        opacity: verifyingId === p.project_id ? 0.6 : 1,
+                      }}
+                    >
+                      {verifyingId === p.project_id ? 'AI Verifying…' : p.ai_verification ? 'Re-verify with AI' : 'Verify with AI'}
+                    </button>
+                  )}
                   <button
                     disabled={busyId === p.project_id}
                     onClick={() => approve(p)}
@@ -1153,6 +1241,24 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                     {busyId === p.project_id ? 'Paying…' : `₹ Sell & Pay ₹${(remainingCredits * (Number(priceVal) || 0)).toFixed(0)}`}
                   </button>
                 </div>
+              ) : (p.evidence?.length || p.evidence_count || 0) > 0 ? (
+                <button
+                  disabled={verifyingId === p.project_id || busyId === p.project_id}
+                  onClick={() => verifyWithAi(p, p.evidence?.[0]?.id)}
+                  style={{
+                    padding: '10px 16px',
+                    background: 'rgba(168,85,247,0.16)',
+                    border: '1px solid rgba(168,85,247,0.45)',
+                    borderRadius: 12,
+                    color: '#d8b4fe',
+                    cursor: 'pointer',
+                    fontWeight: 800,
+                    fontSize: 13,
+                    opacity: verifyingId === p.project_id ? 0.6 : 1,
+                  }}
+                >
+                  {verifyingId === p.project_id ? 'AI Verifying…' : p.ai_verification ? 'Re-verify with AI' : 'Verify with AI'}
+                </button>
               ) : null}
             </motion.div>
             );

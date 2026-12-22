@@ -27,6 +27,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from ..database import get_db
+from ..services.carbon_verifier import (
+    build_ai_audit_payload,
+    get_latest_ai_verification,
+    verify_stored_evidence,
+)
 from ..models import (
     AdminCreditDecision,
     CarbonCreditToken,
@@ -658,6 +663,7 @@ def get_farmer_detail(
                 "start_date": pr.start_date.isoformat() if pr.start_date else None,
                 "admin_reviewed_at": pr.admin_reviewed_at.isoformat() if pr.admin_reviewed_at else None,
                 "evidence_count": len(pr.evidence or []),
+                "ai_verification": get_latest_ai_verification(db, pr.id),
                 "evidence": [
                     {
                         "id": ev.id,
@@ -752,7 +758,7 @@ def credit_queue(
                 issuance_payload = _parse_decision_payload(shared_issue.admin_note)
         audit_events = db.query(AdminCreditDecision).filter(
             AdminCreditDecision.project_id == p.id,
-            AdminCreditDecision.action.in_(["workflow_event", "evidence_review", "monitoring_record", "allocation_proposed", "farmer_allocation", "allocation_declined", "buyer_sale", "farmer_payout", "farmer_transfer"]),
+            AdminCreditDecision.action.in_(["workflow_event", "evidence_review", "ai_evidence_audit", "monitoring_record", "allocation_proposed", "farmer_allocation", "allocation_declined", "buyer_sale", "farmer_payout", "farmer_transfer"]),
         ).order_by(AdminCreditDecision.decided_at.asc(), AdminCreditDecision.id.asc()).all()
         row_status = p.status
         summary = _project_ledger_summary(db, p)
@@ -833,6 +839,7 @@ def credit_queue(
             "additionality_passes": None,
             "eligibility_note": "The external project partner determines eligibility; this platform records declarations, evidence, and partner references.",
             "evidence_count": len(evidence),
+            "ai_verification": get_latest_ai_verification(db, p.id),
             "evidence": [
                 {
                     "id": e.id,
@@ -1429,6 +1436,69 @@ def _parse_decision_payload(raw: Optional[str]) -> dict:
         return value if isinstance(value, dict) else {}
     except (TypeError, ValueError):
         return {}
+@router.post("/carbon/{project_id}/ai-verify")
+async def ai_verify_project_evidence(
+    project_id: int,
+    evidence_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    _: bool = Depends(require_admin),
+):
+    """Run Gemini Vision / agronomic AI verification on uploaded field evidence."""
+    project = db.query(CarbonProject).filter(CarbonProject.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    evidence_list = (
+        db.query(CarbonEvidence)
+        .filter(CarbonEvidence.project_id == project.id)
+        .order_by(CarbonEvidence.created_at.desc(), CarbonEvidence.id.desc())
+        .all()
+    )
+    if not evidence_list:
+        raise HTTPException(status_code=409, detail="No field evidence photos uploaded for this project yet.")
+    target = (
+        next((item for item in evidence_list if item.id == evidence_id), None)
+        if evidence_id is not None
+        else evidence_list[0]
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="Requested evidence item was not found on this project.")
+
+    triage = await verify_stored_evidence(target, project.methodology)
+    audit_payload = build_ai_audit_payload(
+        triage,
+        evidence_id=target.id,
+        verified_by="admin_ai_audit",
+    )
+    target.verified = audit_payload["is_valid"]
+    if audit_payload["is_valid"] and project.status == "Evidence_Pending":
+        project.status = "Under_Review"
+    db.add(AdminCreditDecision(
+        project_id=project.id,
+        action="ai_evidence_audit",
+        credits_issued=0.0,
+        admin_note=json.dumps(audit_payload),
+    ))
+    _log_operation(
+        db,
+        user_id=project.user_id,
+        operation="ai_evidence_verified",
+        plot_id=project.plot_id,
+        project_id=project.id,
+        detail=audit_payload,
+    )
+    db.commit()
+    verdict_prefix = "AI Verification Passed" if audit_payload["is_valid"] else "AI Verification Flagged"
+    return {
+        "project_id": project.id,
+        "status": project.status,
+        **audit_payload,
+        "message": (
+            f"{verdict_prefix} ({audit_payload['confidence']}% • {audit_payload['detected_practice']}): "
+            f"{audit_payload['reason']}"
+        ),
+    }
+
+
 @router.post("/carbon/{project_id}/reject")
 def reject_project(
     project_id: int,
