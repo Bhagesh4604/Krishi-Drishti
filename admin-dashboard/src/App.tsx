@@ -5,7 +5,7 @@ import AgritechDashboard from './AgritechDashboard';
 import {
   LayoutDashboard, Users, Leaf, FileText,
   ShieldCheck, LogOut, RefreshCw, Search,
-  CheckCircle2, AlertTriangle,
+  CheckCircle2, AlertTriangle, Wallet,
   Sprout, MapPin,
   Eye, X, ChevronRight, Globe
 } from 'lucide-react';
@@ -16,6 +16,12 @@ import {
 } from 'recharts';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'https://krishi-drishti-api.onrender.com/api';
+const API_ORIGIN = API_BASE.replace(/\/api\/?$/, '');
+const resolveEvidenceUrl = (url?: string | null) => {
+  if (!url) return '';
+  if (url.startsWith('data:') || url.startsWith('http://') || url.startsWith('https://')) return url;
+  return url.startsWith('/') ? `${API_ORIGIN}${url}` : `${API_ORIGIN}/${url}`;
+};
 const getAdminToken = () => localStorage.getItem('kd_admin_token') || '';
 const getAdminHeaders = (tokenOverride?: string) => ({
   Authorization: `Bearer ${tokenOverride ?? getAdminToken()}`,
@@ -33,12 +39,53 @@ interface Stats {
   monthly_credits: {month:string; credits:number}[];
 }
 
+interface PayoutAccount {
+  account_holder_name?: string;
+  preferred_method?: string;
+  upi_id?: string;
+  bank_name?: string;
+  bank_account_number?: string;
+  ifsc_code?: string;
+  updated_at?: string | null;
+}
+
+interface PayoutRecord {
+  id: string;
+  project_id: number;
+  farmer_id: number;
+  farmer_name: string;
+  farmer_phone: string;
+  district: string;
+  plot_name: string;
+  buyer_name: string;
+  credits_sold: number;
+  gross_proceeds_inr: number;
+  farmer_payout_inr: number;
+  payment_method: string;
+  payment_reference: string;
+  sale_reference: string;
+  payout_destination: string;
+  payment_date: string;
+  status: string;
+}
+
 interface Farmer {
   id: number; name: string; phone: string; email?: string;
   district: string; state?: string; village?: string;
   land_size?: number; farming_type?: string; trust_score?: number;
   created_at: string; plots_count: number; projects_count: number;
-  total_credits: number; available_credits?: number; status?: string;
+  total_credits: number; available_credits?: number; total_payout_inr?: number;
+  payout_account?: PayoutAccount | null; status?: string;
+}
+
+interface EvidenceItem {
+  id: number;
+  description?: string;
+  image_url?: string;
+  geo_lat?: number | null;
+  geo_lng?: number | null;
+  verified?: boolean;
+  created_at?: string;
 }
 
 interface CarbonProject {
@@ -46,6 +93,7 @@ interface CarbonProject {
   farmer_name: string;
   farmer_phone: string;
   district?: string;
+  payout_account?: PayoutAccount | null;
   plot_name?: string;
   plot_area?: number;
   crop_type?: string;
@@ -59,14 +107,24 @@ interface CarbonProject {
   available_credits: number;
   farmer_payout_due_inr?: number;
   farmer_payout_paid_inr?: number;
-  evidence_count?: number;
-  evidence?: Array<{
-    id: number;
-    description?: string;
-    image_url?: string;
-    verified?: boolean;
-    created_at?: string;
+  sales?: Array<{
+    sale_reference?: string;
+    buyer_name?: string;
+    credits_sold?: number;
+    gross_proceeds_inr?: number;
+    settlement_date?: string;
   }>;
+  payouts?: Array<{
+    sale_reference?: string;
+    buyer_name?: string;
+    payment_method?: string;
+    payment_reference?: string;
+    payout_destination?: string;
+    amount_paid_inr?: number;
+    payment_date?: string;
+  }>;
+  evidence_count?: number;
+  evidence?: EvidenceItem[];
   registry_issuance_reference?: string | null;
   token_id?: string | null;
 }
@@ -314,7 +372,137 @@ const ApiErrorBanner = ({
 };
 
 // ─── Farmer Detail Modal ──────────────────────────────────────────────────────
-const FarmerModal = ({ farmer, onClose }: { farmer: Farmer; onClose: () => void }) => (
+const EvidenceLightbox = ({
+  item,
+  onClose,
+}: {
+  item: { url: string; caption?: string; gps?: string; date?: string; verified?: boolean } | null;
+  onClose: () => void;
+}) => {
+  if (!item) return null;
+  return (
+    <AnimatePresence>
+      <motion.div
+        initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+        onClick={onClose}
+        style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.88)', zIndex: 1200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, backdropFilter: 'blur(8px)' }}
+      >
+        <motion.div
+          initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.94, opacity: 0 }}
+          onClick={e => e.stopPropagation()}
+          style={{ ...glassCard, borderRadius: 20, padding: 20, width: '100%', maxWidth: 680 }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 800, color: '#fff' }}>{item.caption || 'Field Evidence Photo'}</div>
+              <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 2, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                {item.gps && <span>GPS: {item.gps}</span>}
+                {item.date && <span>Uploaded: {item.date}</span>}
+                <span>Status: {item.verified ? 'Verified' : 'Pending Review'}</span>
+              </div>
+            </div>
+            <button onClick={onClose} style={{ background: 'rgba(255,255,255,0.1)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: 10, padding: 8, cursor: 'pointer', color: '#fff' }}>
+              <X size={18} />
+            </button>
+          </div>
+          <img
+            src={item.url}
+            alt={item.caption || 'Evidence preview'}
+            style={{ width: '100%', maxHeight: '72vh', objectFit: 'contain', borderRadius: 14, background: '#050b07' }}
+          />
+        </motion.div>
+      </motion.div>
+    </AnimatePresence>
+  );
+};
+
+const EvidenceTile = ({
+  ev,
+  onInspect,
+}: {
+  ev: EvidenceItem;
+  onInspect: (item: { url: string; caption?: string; gps?: string; date?: string; verified?: boolean }) => void;
+}) => {
+  const [imgBroken, setImgBroken] = useState(false);
+  const src = resolveEvidenceUrl(ev.image_url);
+  const gps = ev.geo_lat != null && ev.geo_lng != null ? `${Number(ev.geo_lat).toFixed(5)}, ${Number(ev.geo_lng).toFixed(5)}` : undefined;
+  const dateStr = ev.created_at ? new Date(ev.created_at).toLocaleString() : undefined;
+  return (
+    <div
+      onClick={() => src && !imgBroken && onInspect({ url: src, caption: ev.description, gps, date: dateStr, verified: ev.verified })}
+      style={{
+        display: 'flex',
+        gap: 10,
+        alignItems: 'center',
+        padding: '8px 10px',
+        borderRadius: 12,
+        background: 'rgba(255,255,255,0.04)',
+        border: '1px solid rgba(255,255,255,0.1)',
+        cursor: src && !imgBroken ? 'pointer' : 'default',
+        maxWidth: 320,
+      }}
+    >
+      {src && !imgBroken ? (
+        <img
+          src={src}
+          alt={ev.description || `Evidence #${ev.id}`}
+          onError={() => setImgBroken(true)}
+          style={{ width: 64, height: 52, borderRadius: 8, objectFit: 'cover', flexShrink: 0, border: '1px solid rgba(0,255,135,0.25)' }}
+        />
+      ) : (
+        <div style={{ width: 64, height: 52, borderRadius: 8, background: 'rgba(255,107,107,0.08)', border: '1px solid rgba(255,107,107,0.25)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: 10, color: '#fca5a5', textAlign: 'center', padding: 4, fontWeight: 700 }}>
+          File Expired
+        </div>
+      )}
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={{ fontSize: 12, fontWeight: 700, color: '#fff', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          {ev.description || `Evidence #${ev.id}`}
+        </div>
+        {gps && (
+          <div style={{ fontSize: 11, color: '#86efac', display: 'flex', alignItems: 'center', gap: 4, marginTop: 2 }}>
+            <MapPin size={11} /> {gps}
+          </div>
+        )}
+        <div style={{ fontSize: 10, color: '#9ca3af', marginTop: 2 }}>
+          {dateStr ? `${dateStr} • ` : ''}{src && !imgBroken ? 'Tap to enlarge' : 'Re-upload photo'}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const EvidenceStrip = ({
+  evidence,
+  onInspect,
+}: {
+  evidence?: EvidenceItem[];
+  onInspect: (item: { url: string; caption?: string; gps?: string; date?: string; verified?: boolean }) => void;
+}) => {
+  if (!evidence || evidence.length === 0) return null;
+  return (
+    <div style={{ marginTop: 10, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+      {evidence.map((ev) => (
+        <EvidenceTile key={ev.id} ev={ev} onInspect={onInspect} />
+      ))}
+    </div>
+  );
+};
+
+const FarmerModal = ({ farmer, onClose }: { farmer: Farmer; onClose: () => void }) => {
+  const [detail, setDetail] = useState<{ projects?: Array<{ id: number; methodology: string; evidence?: EvidenceItem[] }> } | null>(null);
+  const [lightboxItem, setLightboxItem] = useState<{ url: string; caption?: string; gps?: string; date?: string; verified?: boolean } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    axios.get(API(`farmers/${farmer.id}`), { headers: getAdminHeaders(), timeout: 30000 })
+      .then((res) => { if (active) setDetail(res.data); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [farmer.id]);
+
+  const allEvidence = (detail?.projects || []).flatMap((pr) => pr.evidence || []);
+
+  return (
   <AnimatePresence>
     <motion.div
       initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
@@ -324,7 +512,7 @@ const FarmerModal = ({ farmer, onClose }: { farmer: Farmer; onClose: () => void 
       <motion.div
         initial={{ scale: 0.9, opacity: 0, y: 20 }} animate={{ scale: 1, opacity: 1, y: 0 }} exit={{ scale: 0.9, opacity: 0 }}
         onClick={e => e.stopPropagation()}
-        style={{ ...glassCard, borderRadius: 24, padding: 36, width: '100%', maxWidth: 520 }}
+        style={{ ...glassCard, borderRadius: 24, padding: 36, width: '100%', maxWidth: 560, maxHeight: '88vh', overflowY: 'auto' }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
           <div>
@@ -348,6 +536,15 @@ const FarmerModal = ({ farmer, onClose }: { farmer: Farmer; onClose: () => void 
             { label: 'Carbon Projects', value: farmer.projects_count },
             { label: 'Total Credits', value: (farmer.total_credits || 0).toFixed(2) + ' tCO₂' },
             { label: 'Available Credits', value: (farmer.available_credits ?? farmer.total_credits ?? 0).toFixed(2) + ' tCO₂' },
+            { label: 'Payouts Disbursed', value: '₹' + Number(farmer.total_payout_inr || 0).toLocaleString() },
+            {
+              label: 'Payout Account',
+              value: farmer.payout_account
+                ? (farmer.payout_account.preferred_method === 'Bank' && farmer.payout_account.bank_account_number
+                    ? `${farmer.payout_account.bank_name || 'Bank'} • ${farmer.payout_account.bank_account_number}`
+                    : farmer.payout_account.upi_id || 'Saved')
+                : 'Not saved yet',
+            },
           ].map(({ label, value }) => (
             <div key={label} style={{ padding: '12px 16px', background: 'rgba(0,0,0,0.3)', borderRadius: 12, border: '1px solid rgba(255,255,255,0.05)' }}>
               <div style={{ fontSize: 10, color: '#aaa', fontWeight: 700, letterSpacing: '0.05em', marginBottom: 4 }}>{label.toUpperCase()}</div>
@@ -355,10 +552,25 @@ const FarmerModal = ({ farmer, onClose }: { farmer: Farmer; onClose: () => void 
             </div>
           ))}
         </div>
+
+        <div style={{ marginTop: 20 }}>
+          <div style={{ fontSize: 11, color: '#aaa', fontWeight: 800, letterSpacing: '0.06em', marginBottom: 6 }}>
+            UPLOADED FIELD EVIDENCE ({allEvidence.length})
+          </div>
+          {allEvidence.length > 0 ? (
+            <EvidenceStrip evidence={allEvidence} onInspect={setLightboxItem} />
+          ) : (
+            <div style={{ fontSize: 12, color: '#777', padding: '10px 12px', borderRadius: 10, background: 'rgba(0,0,0,0.25)' }}>
+              No field photos uploaded for this farmer yet.
+            </div>
+          )}
+        </div>
       </motion.div>
     </motion.div>
+    <EvidenceLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
   </AnimatePresence>
-);
+  );
+};
 
 // ─── Views ───────────────────────────────────────────────────────────────────
 const OverviewView = ({ onReauth }: { onReauth: () => void }) => {
@@ -647,26 +859,51 @@ const FarmersView = ({ onReauth }: { onReauth: () => void }) => {
   );
 };
 
+const isProjectIssued = (p: CarbonProject) =>
+  p.status === 'Farmer_Allocated' ||
+  ((p.status === 'Issued' || p.status === 'Verified') &&
+    (Number(p.farmer_allocation_credits || 0) > 0 ||
+      Number(p.verified_credits || 0) > 0 ||
+      Number(p.available_credits || 0) > 0)) ||
+  Number(p.farmer_payout_paid_inr || 0) > 0 ||
+  Number(p.credits_sold || 0) > 0;
+
+const formatPayoutDestination = (acct?: PayoutAccount | null): string => {
+  if (!acct) return '';
+  if (acct.preferred_method === 'Bank' && acct.bank_account_number) {
+    return `${acct.bank_name || 'Bank'} • ${acct.bank_account_number}${acct.ifsc_code ? ` (${acct.ifsc_code})` : ''}`;
+  }
+  return acct.upi_id || acct.bank_account_number || '';
+};
+
 const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
   const { data, loading, error, errorStatus, wakingUp, refetch } = useApi<{ projects: CarbonProject[]; count?: number; total?: number }>(API('carbon/queue?limit=50'));
   const [creditInputs, setCreditInputs] = useState<Record<number, string>>({});
   const [priceInputs, setPriceInputs] = useState<Record<number, string>>({});
   const [buyerInputs, setBuyerInputs] = useState<Record<number, string>>({});
+  const [methodInputs, setMethodInputs] = useState<Record<number, string>>({});
+  const [refInputs, setRefInputs] = useState<Record<number, string>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'issued' | 'settled'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'with_evidence' | 'pending' | 'issued' | 'settled'>('all');
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [lightboxItem, setLightboxItem] = useState<{ url: string; caption?: string; gps?: string; date?: string; verified?: boolean } | null>(null);
 
   const settle = async (p: CarbonProject) => {
     const remaining = Number(p.available_credits || 0);
     if (remaining <= 0) return;
     const price = Number(priceInputs[p.project_id] ?? '1200');
     const buyer = (buyerInputs[p.project_id] ?? 'GreenCarbon Buyer').trim() || 'GreenCarbon Buyer';
+    const paymentMethod = (methodInputs[p.project_id] ?? p.payout_account?.preferred_method ?? 'UPI').trim() || 'UPI';
+    const customRef = (refInputs[p.project_id] ?? '').trim() || undefined;
+    const payoutDest = formatPayoutDestination(p.payout_account) || undefined;
     if (!Number.isFinite(price) || price <= 0) {
-      alert('Enter a valid positive INR price per tCO₂e.');
+      setActionError('Enter a valid positive INR price per tCO₂e.');
       return;
     }
     setBusyId(p.project_id);
     setActionBanner(null);
+    setActionError(null);
     try {
       const res = await axios.post(
         `${API_BASE}/admin/carbon/${p.project_id}/quick-settle`,
@@ -674,15 +911,17 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
           credits_sold: remaining,
           price_per_tco2e_inr: price,
           buyer_name: buyer,
-          payment_method: 'UPI',
+          payment_method: paymentMethod,
+          payment_reference: customRef,
+          payout_destination: payoutDest,
           admin_note: 'Settled and paid to farmer from Admin Dashboard',
         },
-        { headers: getAdminHeaders() }
+        { headers: getAdminHeaders(), timeout: 65000 }
       );
-      setActionBanner(`Paid ₹${Number(res.data.farmer_payout_inr).toFixed(0)} to ${p.farmer_name} (${res.data.payment_reference})`);
+      setActionBanner(`Paid ₹${Number(res.data.farmer_payout_inr).toFixed(0)} via ${res.data.payment_method} to ${p.farmer_name} (${res.data.payment_reference})`);
       refetch();
     } catch (e: any) {
-      alert(e.response?.data?.detail || 'Settlement failed');
+      setActionError(describeAdminApiError(e).message);
     } finally {
       setBusyId(null);
     }
@@ -693,21 +932,22 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
     const rawVal = creditInputs[p.project_id] ?? String(suggested);
     const credits = Number(rawVal);
     if (!Number.isFinite(credits) || credits <= 0) {
-      alert('Enter a valid positive carbon credit amount (tCO₂e).');
+      setActionError('Enter a valid positive carbon credit amount (tCO₂e).');
       return;
     }
     setBusyId(p.project_id);
     setActionBanner(null);
+    setActionError(null);
     try {
       const res = await axios.post(
         `${API_BASE}/admin/carbon/${p.project_id}/quick-issue`,
         { credits_to_issue: credits, admin_note: 'Approved and issued from Admin Dashboard' },
-        { headers: getAdminHeaders() }
+        { headers: getAdminHeaders(), timeout: 65000 }
       );
       setActionBanner(`Issued ${res.data.available_credits} tCO₂e to ${p.farmer_name} (Token ${res.data.token_id})`);
       refetch();
     } catch (e: any) {
-      alert(e.response?.data?.detail || 'Approval failed');
+      setActionError(describeAdminApiError(e).message);
     } finally {
       setBusyId(null);
     }
@@ -718,37 +958,42 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
     if (!reason || !reason.trim()) return;
     setBusyId(p.project_id);
     setActionBanner(null);
+    setActionError(null);
     try {
       await axios.post(
         `${API_BASE}/admin/carbon/${p.project_id}/reject`,
         { rejection_reason: reason.trim(), admin_note: 'Rejected from Admin Dashboard' },
-        { headers: getAdminHeaders() }
+        { headers: getAdminHeaders(), timeout: 65000 }
       );
       setActionBanner(`Marked project #${p.project_id} for correction.`);
       refetch();
     } catch (e: any) {
-      alert(e.response?.data?.detail || 'Rejection failed');
+      setActionError(describeAdminApiError(e).message);
     } finally {
       setBusyId(null);
     }
   };
 
   const filteredProjects = (data?.projects || []).filter((p) => {
-    if (statusFilter === 'pending') return p.status !== 'Farmer_Allocated';
-    if (statusFilter === 'issued') return p.status === 'Farmer_Allocated' && Number(p.available_credits || 0) > 0;
+    const issued = isProjectIssued(p);
+    const evCount = p.evidence_count ?? p.evidence?.length ?? 0;
+    if (statusFilter === 'with_evidence') return evCount > 0;
+    if (statusFilter === 'pending') return !issued;
+    if (statusFilter === 'issued') return issued && Number(p.available_credits || 0) > 0;
     if (statusFilter === 'settled') return Number(p.farmer_payout_paid_inr || 0) > 0 || Number(p.credits_sold || 0) > 0;
     return true;
   });
+  const withEvidenceCount = (data?.projects || []).filter((p) => (p.evidence_count ?? p.evidence?.length ?? 0) > 0).length;
   return (
     <div style={{ padding: '32px 36px', position: 'relative', zIndex: 10 }}>
       <div style={{ marginBottom: 24 }}>
         <h1 style={{ fontSize: 32, fontWeight: 900, color: '#fff', letterSpacing: '-0.02em' }}>Carbon Credit Queue</h1>
-        <p style={{ color: '#888', fontSize: 15, marginTop: 4 }}>Review submissions, issue credits in one click, and settle farmer payouts</p>
+        <p style={{ color: '#888', fontSize: 15, marginTop: 4 }}>Review submissions, inspect uploaded field photos, issue credits, and settle farmer payouts</p>
       </div>
-      <ApiErrorBanner error={error} errorStatus={errorStatus} loading={loading} wakingUp={wakingUp} onRetry={refetch} onReauth={onReauth} />
+      <ApiErrorBanner error={error || actionError} errorStatus={errorStatus} loading={loading} wakingUp={wakingUp} onRetry={refetch} onReauth={onReauth} />
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div style={{ display: 'flex', gap: 10, marginBottom: 4, flexWrap: 'wrap', alignItems: 'center' }}>
-          {(['all', 'pending', 'issued', 'settled'] as const).map((tab) => (
+          {(['all', 'with_evidence', 'pending', 'issued', 'settled'] as const).map((tab) => (
             <button
               key={tab}
               onClick={() => setStatusFilter(tab)}
@@ -763,7 +1008,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                 fontSize: 12,
               }}
             >
-              {tab === 'all' ? 'All Projects' : tab === 'pending' ? 'Needs Approval' : tab === 'issued' ? 'Issued' : 'Paid / Settled'}
+              {tab === 'all' ? 'All Projects' : tab === 'with_evidence' ? `With Photos (${withEvidenceCount})` : tab === 'pending' ? 'Needs Approval' : tab === 'issued' ? 'Issued' : 'Paid / Settled'}
             </button>
           ))}
           {actionBanner && (
@@ -779,13 +1024,17 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
             </div>
           ) : (
           filteredProjects.map((p, i) => {
-            const isIssued = p.status === 'Farmer_Allocated';
+            const isIssued = isProjectIssued(p);
             const remainingCredits = Number(p.available_credits || 0);
             const paidInr = Number(p.farmer_payout_paid_inr || 0);
             const suggested = p.plot_area && p.plot_area > 0 ? (Math.round(p.plot_area * 2.5 * 10) / 10).toFixed(1) : '5.0';
             const creditVal = creditInputs[p.project_id] ?? suggested;
             const priceVal = priceInputs[p.project_id] ?? '1200';
             const buyerVal = buyerInputs[p.project_id] ?? 'GreenCarbon Buyer';
+            const methodVal = methodInputs[p.project_id] ?? (p.payout_account?.preferred_method || 'UPI');
+            const refVal = refInputs[p.project_id] ?? '';
+            const payoutDest = formatPayoutDestination(p.payout_account);
+            const latestPayout = p.payouts && p.payouts.length > 0 ? p.payouts[p.payouts.length - 1] : null;
             return (
             <motion.div key={p.project_id} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.04 }}
               style={{ ...glassCard, borderRadius: 16, padding: '24px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 24, flexWrap: 'wrap' }}>
@@ -801,24 +1050,35 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                     border: isIssued ? '1px solid rgba(0,255,135,0.35)' : '1px solid rgba(255,217,61,0.3)',
                     fontWeight: 800,
                   }}>
-                    {isIssued ? (remainingCredits > 0 ? 'Issued to Wallet' : 'Settled & Paid') : p.status.replace(/_/g, ' ')}
+                    {isIssued ? (remainingCredits > 0 ? 'Issued to Wallet' : (paidInr > 0 ? 'Settled & Paid' : 'Issued')) : p.status.replace(/_/g, ' ')}
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: 20, fontSize: 13, color: '#aaa', fontWeight: 600, flexWrap: 'wrap' }}>
                   <span>Plot: {p.plot_name || `#${p.project_id}`} ({Number(p.plot_area || 0).toFixed(2)} ac)</span>
                   <span>Practice: {p.methodology}</span>
-                  <span>Evidence: {p.evidence_count ?? 0} photo(s)</span>
+                  <span style={{ color: (p.evidence_count ?? 0) > 0 ? '#00ff87' : '#aaa' }}>Evidence: {p.evidence_count ?? 0} photo(s)</span>
+                  {payoutDest && <span style={{ color: '#93c5fd' }}>Payout A/C: {payoutDest}</span>}
                   {isIssued && (
                     <span style={{ color: '#00ff87', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <CheckCircle2 size={14} /> {remainingCredits.toFixed(2)} available / {Number(p.verified_credits || 0).toFixed(2)} tCO₂e {p.token_id ? `• ${p.token_id}` : ''}
+                      <CheckCircle2 size={14} /> {remainingCredits.toFixed(2)} available / {Number(p.verified_credits || p.farmer_allocation_credits || 0).toFixed(2)} tCO₂e {p.token_id ? `• ${p.token_id}` : ''}
                     </span>
                   )}
                   {paidInr > 0 && (
                     <span style={{ color: '#ffd93d', fontWeight: 800 }}>
-                      ₹{paidInr.toFixed(0)} paid ({Number(p.credits_sold || 0).toFixed(2)} tCO₂e sold)
+                      ₹{paidInr.toLocaleString()} paid ({Number(p.credits_sold || 0).toFixed(2)} tCO₂e sold)
                     </span>
                   )}
                 </div>
+                <EvidenceStrip evidence={p.evidence} onInspect={setLightboxItem} />
+                {latestPayout && (
+                  <div style={{ marginTop: 10, padding: '8px 12px', borderRadius: 10, background: 'rgba(255,217,61,0.07)', border: '1px solid rgba(255,217,61,0.2)', fontSize: 12, color: '#fde68a', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                    <span>Method: <strong>{latestPayout.payment_method || 'UPI'}</strong></span>
+                    <span>Ref: <strong>{latestPayout.payment_reference || '—'}</strong></span>
+                    {latestPayout.payout_destination && <span>To: <strong>{latestPayout.payout_destination}</strong></span>}
+                    {latestPayout.buyer_name && <span>Buyer: <strong>{latestPayout.buyer_name}</strong></span>}
+                    {latestPayout.payment_date && <span>Date: <strong>{latestPayout.payment_date}</strong></span>}
+                  </div>
+                )}
               </div>
               {!isIssued ? (
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -849,13 +1109,29 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                   </button>
                 </div>
               ) : remainingCredits > 0 ? (
-                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <input
                     type="text"
                     value={buyerVal}
                     onChange={(e) => setBuyerInputs((prev) => ({ ...prev, [p.project_id]: e.target.value }))}
                     placeholder="Buyer name"
-                    style={{ width: 140, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 10, padding: '8px 10px', color: '#fff', fontWeight: 600, fontSize: 12, outline: 'none' }}
+                    style={{ width: 130, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 10, padding: '8px 10px', color: '#fff', fontWeight: 600, fontSize: 12, outline: 'none' }}
+                  />
+                  <select
+                    value={methodVal}
+                    onChange={(e) => setMethodInputs((prev) => ({ ...prev, [p.project_id]: e.target.value }))}
+                    style={{ background: '#071c12', border: '1px solid rgba(255,255,255,0.15)', borderRadius: 10, padding: '8px 10px', color: '#fff', fontWeight: 700, fontSize: 12, outline: 'none' }}
+                  >
+                    <option value="UPI">UPI</option>
+                    <option value="Bank">Bank / NEFT</option>
+                    <option value="IMPS">IMPS</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={refVal}
+                    onChange={(e) => setRefInputs((prev) => ({ ...prev, [p.project_id]: e.target.value }))}
+                    placeholder="Txn / UTR Ref (opt)"
+                    style={{ width: 125, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 10, padding: '8px 10px', color: '#fff', fontWeight: 600, fontSize: 12, outline: 'none' }}
                   />
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 10, padding: '6px 10px' }}>
                     <span style={{ fontSize: 12, color: '#9ca3af', fontWeight: 700 }}>₹</span>
@@ -865,7 +1141,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                       step="50"
                       value={priceVal}
                       onChange={(e) => setPriceInputs((prev) => ({ ...prev, [p.project_id]: e.target.value }))}
-                      style={{ width: 64, background: 'transparent', border: 'none', color: '#fff', fontWeight: 800, fontSize: 13, outline: 'none' }}
+                      style={{ width: 58, background: 'transparent', border: 'none', color: '#fff', fontWeight: 800, fontSize: 13, outline: 'none' }}
                     />
                     <span style={{ fontSize: 11, color: '#9ca3af', fontWeight: 700 }}>/t</span>
                   </div>
@@ -884,6 +1160,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
           )
         }
       </div>
+      <EvidenceLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
     </div>
   );
 };
@@ -936,11 +1213,92 @@ const AuditView = ({ onReauth }: { onReauth: () => void }) => {
   );
 };
 
+const PayoutsView = ({ onReauth }: { onReauth: () => void }) => {
+  const { data, loading, error, errorStatus, wakingUp, refetch } = useApi<{
+    payouts: PayoutRecord[];
+    total_payout_inr: number;
+    total_credits_sold: number;
+    count: number;
+  }>(API('payouts?limit=100'));
+  const payouts = data?.payouts || [];
+
+  return (
+    <div style={{ padding: '32px 36px', position: 'relative', zIndex: 10 }}>
+      <div style={{ marginBottom: 24 }}>
+        <h1 style={{ fontSize: 32, fontWeight: 900, color: '#fff', letterSpacing: '-0.02em' }}>Payouts & Settlement Ledger</h1>
+        <p style={{ color: '#888', fontSize: 15, marginTop: 4 }}>All recorded farmer UPI/Bank payout accounts, buyer settlements, and payment references</p>
+      </div>
+      <ApiErrorBanner error={error} errorStatus={errorStatus} loading={loading} wakingUp={wakingUp} onRetry={refetch} onReauth={onReauth} />
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 16, marginBottom: 24 }}>
+        {[
+          { label: 'Total Payouts Disbursed', value: `₹${Number(data?.total_payout_inr || 0).toLocaleString()}`, color: '#ffd93d' },
+          { label: 'Credits Settled', value: `${Number(data?.total_credits_sold || 0).toFixed(2)} tCO₂e`, color: '#00ff87' },
+          { label: 'Payout Transactions', value: String(data?.count ?? payouts.length), color: '#00d4ff' },
+        ].map((card) => (
+          <div key={card.label} style={{ ...glassCard, padding: 20, borderRadius: 16 }}>
+            <div style={{ fontSize: 11, fontWeight: 800, color: '#888', textTransform: 'uppercase', marginBottom: 6 }}>{card.label}</div>
+            <div style={{ fontSize: 24, fontWeight: 900, color: card.color }}>{loading ? <Skeleton w={90} h={26} /> : card.value}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ ...glassCard, borderRadius: 20, overflow: 'hidden' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', background: 'rgba(0,0,0,0.4)' }}>
+              {['Date', 'Farmer', 'Plot', 'Payout Destination', 'Buyer', 'Credits', 'Payout (₹)', 'Method & Ref', 'Status'].map(h => (
+                <th key={h} style={{ padding: '14px 18px', textAlign: 'left', fontSize: 11, fontWeight: 900, color: '#888', letterSpacing: '0.05em', textTransform: 'uppercase' }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {loading ? Array(5).fill(0).map((_, i) => (
+              <tr key={i} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                {Array(9).fill(0).map((_, j) => <td key={j} style={{ padding: '16px 18px' }}><Skeleton h={14} w="80%" /></td>)}
+              </tr>
+            )) : payouts.length === 0 ? (
+              <tr>
+                <td colSpan={9} style={{ padding: '40px 24px', textAlign: 'center', color: '#888', fontSize: 14 }}>
+                  {error ? 'No payouts loaded due to backend connection error above.' : 'No farmer payouts recorded yet. Settle an issued project in Carbon Queue to create a payout record.'}
+                </td>
+              </tr>
+            ) : payouts.map((row) => (
+              <tr key={row.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', fontSize: 13 }}>
+                <td style={{ padding: '14px 18px', color: '#aaa', fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}>{row.payment_date || '—'}</td>
+                <td style={{ padding: '14px 18px' }}>
+                  <div style={{ color: '#fff', fontWeight: 700 }}>{row.farmer_name}</div>
+                  <div style={{ color: '#888', fontSize: 11 }}>{row.farmer_phone}</div>
+                </td>
+                <td style={{ padding: '14px 18px', color: '#ddd' }}>{row.plot_name} (#{row.project_id})</td>
+                <td style={{ padding: '14px 18px', color: '#93c5fd', fontSize: 12 }}>{row.payout_destination}</td>
+                <td style={{ padding: '14px 18px', color: '#ccc' }}>{row.buyer_name}</td>
+                <td style={{ padding: '14px 18px', color: '#00ff87', fontWeight: 700 }}>{Number(row.credits_sold || 0).toFixed(2)}</td>
+                <td style={{ padding: '14px 18px', color: '#ffd93d', fontWeight: 900 }}>₹{Number(row.farmer_payout_inr || 0).toLocaleString()}</td>
+                <td style={{ padding: '14px 18px' }}>
+                  <div style={{ color: '#fff', fontWeight: 700, fontSize: 12 }}>{row.payment_method}</div>
+                  <div style={{ color: '#888', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 }}>{row.payment_reference}</div>
+                </td>
+                <td style={{ padding: '14px 18px' }}>
+                  <span style={{ fontSize: 11, padding: '4px 10px', borderRadius: 12, fontWeight: 800, background: row.status === 'Paid' ? 'rgba(0,255,135,0.14)' : 'rgba(255,217,61,0.14)', color: row.status === 'Paid' ? '#00ff87' : '#ffd93d' }}>
+                    {row.status}
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};
+
 // ─── Sidebar & Layout ────────────────────────────────────────────────────────
 const NAV = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'farmers', label: 'Farmer Registry', icon: Users },
   { id: 'carbon', label: 'Carbon Queue', icon: Leaf },
+  { id: 'payouts', label: 'Payouts & Ledger', icon: Wallet },
   { id: 'audit', label: 'Audit Log', icon: FileText },
 ];
 
@@ -1054,6 +1412,7 @@ export default function App() {
         case 'overview': return <OverviewView key={refreshKey} onReauth={openReauth} />;
         case 'farmers': return <FarmersView key={refreshKey} onReauth={openReauth} />;
         case 'carbon': return <CarbonView key={refreshKey} onReauth={openReauth} />;
+        case 'payouts': return <PayoutsView key={refreshKey} onReauth={openReauth} />;
         case 'audit': return <AuditView key={refreshKey} onReauth={openReauth} />;
         default: return <OverviewView key={refreshKey} onReauth={openReauth} />;
       }

@@ -118,6 +118,7 @@ def test_simple_carbon_flow_enroll_upload_quick_issue_and_wallet(isolated_client
     )
     assert up_res.status_code == 200, up_res.text
     assert up_res.json()["status"] == "Evidence_Pending"
+    assert up_res.json()["image_url"].startswith(("data:image/jpeg;base64,", "https://", "http://", "/uploads/"))
 
     ver_res = client.post(f"/api/carbon/{project_id}/verify", headers=farmer_headers)
     assert ver_res.status_code == 200, ver_res.text
@@ -162,6 +163,17 @@ def test_simple_carbon_flow_enroll_upload_quick_issue_and_wallet(isolated_client
     assert q_proj["status"] == "Farmer_Allocated"
     assert q_proj["available_credits"] == 12.5
     assert q_proj["token_id"] == issue_data["token_id"]
+    assert q_proj["evidence_count"] == 1
+    assert len(q_proj["evidence"]) == 1
+    assert q_proj["evidence"][0]["image_url"] == up_res.json()["image_url"]
+    assert q_proj["evidence"][0]["geo_lat"] == 13.005
+    assert q_proj["evidence"][0]["geo_lng"] == 77.505
+
+    detail_res = client.get(f"/api/admin/farmers/{q_proj['farmer_id']}", headers=admin_headers)
+    assert detail_res.status_code == 200, detail_res.text
+    detail_proj = next(p for p in detail_res.json()["projects"] if p["id"] == project_id)
+    assert detail_proj["evidence_count"] == 1
+    assert detail_proj["evidence"][0]["image_url"] == up_res.json()["image_url"]
 
     # 5. Farmer sells 5.0 tCO2e directly via Marketplace quick-sell and receives INR payout
     sell_res = client.post(
@@ -317,3 +329,112 @@ def test_admin_queue_handles_multiple_tokens_and_all_dashboard_endpoints(isolate
     ops_res = client.get("/api/admin/operations?limit=50", headers=admin_headers)
     assert ops_res.status_code == 200
     assert len(ops_res.json()["logs"]) >= 1
+
+
+def test_payout_account_persistence_and_legacy_records_visibility(isolated_client):
+    """Verify farmer payout account persists to DB, syncs to admin payouts ledger, and legacy Issued/Transaction rows appear."""
+    from backend.main import app
+    from backend.database import get_db
+    from backend.models import CarbonProject, AdminCreditDecision, CarbonTransaction
+
+    client = isolated_client["client"]
+    farmer_headers = isolated_client["farmer_headers"]
+    admin_headers = isolated_client["admin_headers"]
+    plot_a_id = isolated_client["plot_a_id"]
+    plot_b_id = isolated_client["plot_b_id"]
+
+    # 1. Farmer saves UPI payout account via mobile endpoint
+    save_acct = client.put(
+        "/api/carbon/payout-account",
+        headers=farmer_headers,
+        json={
+            "account_holder_name": "Test Demo Farmer",
+            "preferred_method": "UPI",
+            "upi_id": "farmerdemo@ybl",
+        },
+    )
+    assert save_acct.status_code == 200, save_acct.text
+    assert save_acct.json()["upi_id"] == "farmerdemo@ybl"
+
+    get_acct = client.get("/api/carbon/payout-account", headers=farmer_headers)
+    assert get_acct.status_code == 200
+    assert get_acct.json()["upi_id"] == "farmerdemo@ybl"
+
+    # 2. Enroll, issue, and settle via Admin Dashboard with payout account attached
+    enroll = client.post(
+        "/api/carbon/enroll",
+        headers=farmer_headers,
+        json={"plot_id": plot_a_id, "methodology": "cover-crop", "intake_data": {"farmer_consent": True}},
+    )
+    assert enroll.status_code == 200
+    pid = enroll.json()["id"]
+
+    issue = client.post(
+        f"/api/admin/carbon/{pid}/quick-issue",
+        headers=admin_headers,
+        json={"credits_to_issue": 4.0},
+    )
+    assert issue.status_code == 200
+
+    settle = client.post(
+        f"/api/admin/carbon/{pid}/quick-settle",
+        headers=admin_headers,
+        json={"price_per_tco2e_inr": 1000.0, "buyer_name": "AgriESG Corp"},
+    )
+    assert settle.status_code == 200, settle.text
+    assert settle.json()["farmer_payout_inr"] == 4000.0
+    assert settle.json()["payout_destination"] == "farmerdemo@ybl"
+
+    # 3. Also insert a legacy Issued project + approved decision + CarbonTransaction
+    db_gen = app.dependency_overrides[get_db]()
+    db = next(db_gen)
+    try:
+        legacy_proj = CarbonProject(
+            plot_id=plot_b_id,
+            user_id=1,
+            methodology="no-till",
+            status="Issued",
+            verified_credits=6.0,
+            available_credits=1.0,
+        )
+        db.add(legacy_proj)
+        db.flush()
+        db.add(AdminCreditDecision(project_id=legacy_proj.id, action="approved", credits_issued=6.0, admin_note="Legacy approval"))
+        db.add(CarbonTransaction(
+            project_id=legacy_proj.id,
+            user_id=1,
+            amount_credits=5.0,
+            amount_inr=6000.0,
+            aggregator_fee_inr=1200.0,
+            farmer_payout_inr=4800.0,
+            status="Completed",
+        ))
+        db.commit()
+        legacy_id = legacy_proj.id
+    finally:
+        db_gen.close()
+
+    # Verify Admin Payouts Ledger, Stats, Farmers, and Mobile Projects all show both new + legacy records cleanly
+    payouts_res = client.get("/api/admin/payouts", headers=admin_headers)
+    assert payouts_res.status_code == 200, payouts_res.text
+    assert payouts_res.json()["total_payout_inr"] == 8800.0
+    assert len(payouts_res.json()["payouts"]) == 2
+    assert any(r["payout_destination"] == "farmerdemo@ybl" and r["farmer_payout_inr"] == 4000.0 for r in payouts_res.json()["payouts"])
+
+    stats_res = client.get("/api/admin/stats", headers=admin_headers)
+    assert stats_res.status_code == 200
+    assert stats_res.json()["total_credits_issued"] == 10.0
+    assert stats_res.json()["total_payout_inr"] == 8800.0
+    assert stats_res.json()["pending_queue"] == 0
+
+    farmers_res = client.get("/api/admin/farmers", headers=admin_headers)
+    assert farmers_res.status_code == 200
+    assert farmers_res.json()["farmers"][0]["payout_account"]["upi_id"] == "farmerdemo@ybl"
+    assert farmers_res.json()["farmers"][0]["total_payout_inr"] == 8800.0
+
+    mobile_projects = client.get("/api/carbon/projects", headers=farmer_headers)
+    assert mobile_projects.status_code == 200
+    legacy_row = next(p for p in mobile_projects.json() if p["id"] == legacy_id)
+    assert legacy_row["status"] == "Issued"
+    assert legacy_row["farmer_payout_paid_inr"] == 4800.0
+    assert legacy_row["available_credits"] == 1.0

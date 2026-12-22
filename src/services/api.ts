@@ -9,56 +9,129 @@ export { apiResponseCache, resilientDispatcher, PriorityLevel };
 
 // Cache last-known position in sessionStorage for quick re-use
 const LOCATION_CACHE_KEY = 'kd_last_location';
+const LOCATION_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
 
-export const getUserLocation = async (): Promise<{ lat: number; lng: number }> => {
-  const FALLBACK = { lat: 21.1458, lng: 79.0882 }; // Nagpur, MH
+export interface UserLocation {
+  lat: number;
+  lng: number;
+  source?: 'saved' | 'gps' | 'ip' | 'fallback';
+  name?: string;
+}
+
+const readCachedLocation = (): UserLocation | null => {
+  try {
+    const raw = sessionStorage.getItem(LOCATION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      typeof parsed?.lat === 'number' &&
+      typeof parsed?.lng === 'number' &&
+      typeof parsed?.ts === 'number' &&
+      Date.now() - parsed.ts < LOCATION_CACHE_MAX_AGE_MS
+    ) {
+      return { lat: parsed.lat, lng: parsed.lng, source: parsed.source };
+    }
+  } catch { /* ignore */ }
+  return null;
+};
+
+const writeCachedLocation = (loc: UserLocation) => {
+  if (loc.source === 'fallback') return;
+  try {
+    sessionStorage.setItem(
+      LOCATION_CACHE_KEY,
+      JSON.stringify({ lat: loc.lat, lng: loc.lng, source: loc.source, ts: Date.now() })
+    );
+  } catch { /* ignore */ }
+};
+
+/** Resolve user coordinates (pinned city -> native/browser GPS -> IP geolocation -> Nagpur fallback). */
+export const getUserLocation = async (
+  onInterim?: (loc: UserLocation) => void
+): Promise<UserLocation> => {
+  const FALLBACK: UserLocation = { lat: 21.1458, lng: 79.0882, source: 'fallback' }; // Nagpur, MH
 
   // ── IP-based geo fallback — CORS-safe providers only ──
-  const fetchIpLocation = async (): Promise<{ lat: number; lng: number }> => {
+  const fetchIpLocation = async (): Promise<UserLocation | null> => {
     // Provider 1: ipinfo.io — no rate-limit issues, returns "loc": "lat,lng"
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
+      const timer = setTimeout(() => controller.abort(), 4000);
       const res = await fetch('https://ipinfo.io/json', { signal: controller.signal });
       clearTimeout(timer);
       const data = await res.json();
       if (data.loc) {
         const [lat, lng] = data.loc.split(',').map(Number);
-        console.log('[Location] IP (ipinfo.io) success:', lat, lng);
-        return { lat, lng };
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          console.log('[Location] IP (ipinfo.io) success:', lat, lng);
+          return { lat, lng, source: 'ip' };
+        }
       }
     } catch { console.warn('[Location] ipinfo.io failed'); }
 
     // Provider 2: geojs.io — free, no API key, CORS-enabled
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
+      const timer = setTimeout(() => controller.abort(), 4000);
       const res = await fetch('https://get.geojs.io/v1/ip/geo.json', { signal: controller.signal });
       clearTimeout(timer);
       const data = await res.json();
-      if (data.latitude && data.longitude) {
-        console.log('[Location] IP (geojs.io) success:', data.latitude, data.longitude);
-        return { lat: parseFloat(data.latitude), lng: parseFloat(data.longitude) };
+      const lat = parseFloat(data.latitude);
+      const lng = parseFloat(data.longitude);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        console.log('[Location] IP (geojs.io) success:', lat, lng);
+        return { lat, lng, source: 'ip' };
       }
     } catch { console.warn('[Location] geojs.io failed'); }
 
-    console.warn('[Location] All IP providers failed, using Nagpur fallback');
-    return FALLBACK;
+    return null;
   };
 
-  // ── If user manually pinned a city via the dashboard picker, honour it ──
+  // ── 1. If user manually pinned a city via the dashboard picker, honour it ──
   try {
     const saved = localStorage.getItem('kd_saved_location');
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (parsed?.lat && parsed?.lng) {
+      if (typeof parsed?.lat === 'number' && typeof parsed?.lng === 'number') {
         console.log('[Location] Using user-pinned city:', parsed);
-        return { lat: parsed.lat, lng: parsed.lng };
+        return { lat: parsed.lat, lng: parsed.lng, source: 'saved', name: parsed.name };
       }
     }
   } catch { /* ignore */ }
 
-  // ── Try Capacitor GPS ONLY on real Android/iOS native ──
+  // ── 2. Fast in-session cache for GPS fixes (or interim IP while refreshing GPS) ──
+  const sessionCached = readCachedLocation();
+  if (sessionCached?.source === 'gps') {
+    console.log('[Location] Using cached session GPS:', sessionCached);
+    return sessionCached;
+  }
+  if (sessionCached && onInterim) {
+    onInterim(sessionCached);
+  }
+
+  // Kick off IP geolocation in parallel ONLY if caller wants a fast interim update
+  // while GPS acquires a fix (prevents premature Nagpur/Mominpura fallback).
+  let resolved = false;
+  let interimTimer: ReturnType<typeof setTimeout> | null = null;
+  if (onInterim && !sessionCached) {
+    interimTimer = setTimeout(() => {
+      if (resolved) return;
+      fetchIpLocation().then((ipLoc) => {
+        if (!resolved && ipLoc) {
+          onInterim(ipLoc);
+        }
+      });
+    }, 2000);
+  }
+
+  const finalize = (loc: UserLocation): UserLocation => {
+    resolved = true;
+    if (interimTimer) clearTimeout(interimTimer);
+    writeCachedLocation(loc);
+    return loc;
+  };
+
+  // ── 3. Native Capacitor GPS on Android/iOS ──
   const isNativeApp = typeof (window as any).Capacitor !== 'undefined' &&
     (window as any).Capacitor?.isNativePlatform?.() === true;
 
@@ -67,75 +140,88 @@ export const getUserLocation = async (): Promise<{ lat: number; lng: number }> =
       let perm: any;
       try { perm = await Geolocation.checkPermissions(); } catch { /* not in Capacitor app */ }
 
-      if (perm?.location === 'granted' || perm?.location === 'prompt') {
-        if (perm.location === 'prompt') {
-          try { perm = await Geolocation.requestPermissions(); } catch { /* ignore */ }
-        }
-        if (perm?.location === 'granted') {
-          console.log('[Location] Trying Capacitor GPS (native)...');
+      if (perm?.location === 'prompt' || perm?.coarseLocation === 'prompt') {
+        try { perm = await Geolocation.requestPermissions(); } catch { /* ignore */ }
+      }
+      if (perm?.location === 'granted' || perm?.coarseLocation === 'granted') {
+        console.log('[Location] Trying Capacitor GPS (native)...');
+        try {
+          const pos = await Geolocation.getCurrentPosition({
+            enableHighAccuracy: true,
+            timeout: 8000,
+            maximumAge: 60000,
+          });
+          return finalize({ lat: pos.coords.latitude, lng: pos.coords.longitude, source: 'gps' });
+        } catch {
+          console.warn('[Location] Capacitor High Accuracy failed, trying native low accuracy (Cell/WiFi)...');
           try {
-            // Give it 15 seconds for a true GPS lock
-            const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
-            return { lat: pos.coords.latitude, lng: pos.coords.longitude };
-          } catch (highAccErr) {
-            console.warn('[Location] Capacitor High Accuracy failed, trying native low accuracy (Cell/WiFi)...');
-            const lowPos = await Geolocation.getCurrentPosition({ enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 });
-            return { lat: lowPos.coords.latitude, lng: lowPos.coords.longitude };
+            const lowPos = await Geolocation.getCurrentPosition({
+              enableHighAccuracy: false,
+              timeout: 5000,
+              maximumAge: 120000,
+            });
+            return finalize({ lat: lowPos.coords.latitude, lng: lowPos.coords.longitude, source: 'gps' });
+          } catch (lowErr: any) {
+            console.warn('[Location] Capacitor low accuracy failed:', lowErr?.message || lowErr);
           }
         }
+      } else {
+        console.warn('[Location] Native location permission not granted:', perm);
       }
     } catch (err: any) {
       console.warn('[Location] All native Capacitor GPS methods failed:', err?.message || err);
     }
-  }
-
-  // ── Try Browser navigator.geolocation for ALL web (Desktop + Mobile) ──
-  const supportsGeo = typeof navigator !== 'undefined' && 'geolocation' in navigator;
-  const isSecure = typeof window !== 'undefined' && window.isSecureContext !== false;
-
-  if (supportsGeo && isSecure) {
-    // High accuracy (GPS hardware / highly accurate Chrome location services)
-    const highAccResult = await new Promise<{ lat: number; lng: number } | null>((resolve) => {
-      console.log('[Location] Trying Browser high-accuracy GPS...');
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          console.log('[Location] ✅ Browser high-accuracy GPS:', pos.coords.latitude, pos.coords.longitude, '±', pos.coords.accuracy, 'm');
-          resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        },
-        (err) => {
-          console.warn(`[Location] Browser high-accuracy GPS error (code ${err.code}): ${err.message}`);
-          resolve(null);
-        },
-        { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
-      );
-    });
-
-    if (highAccResult) return highAccResult;
-
-    // Low accuracy fallback (Standard browser location)
-    const lowAccResult = await new Promise<{ lat: number; lng: number } | null>((resolve) => {
-      console.log('[Location] Trying Browser low-accuracy GPS...');
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          console.log('[Location] ✅ Browser low-accuracy GPS:', pos.coords.latitude, pos.coords.longitude, '±', pos.coords.accuracy, 'm');
-          resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        },
-        (err) => {
-          console.warn(`[Location] Browser low-accuracy GPS error (code ${err.code}): ${err.message}`);
-          resolve(null);
-        },
-        { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
-      );
-    });
-
-    if (lowAccResult) return lowAccResult;
   } else {
-    console.warn('[Location] Browser geolocation not available. isSecureContext:', isSecure, 'supportsGeo:', supportsGeo);
+    // ── 4. Browser navigator.geolocation (web / desktop only) ──
+    const supportsGeo = typeof navigator !== 'undefined' && 'geolocation' in navigator;
+    const isSecure = typeof window !== 'undefined' && window.isSecureContext !== false;
+
+    if (supportsGeo && isSecure) {
+      const highAccResult = await new Promise<UserLocation | null>((resolve) => {
+        console.log('[Location] Trying Browser high-accuracy GPS...');
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            console.log('[Location] Browser high-accuracy GPS:', pos.coords.latitude, pos.coords.longitude);
+            resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, source: 'gps' });
+          },
+          (err) => {
+            console.warn(`[Location] Browser high-accuracy GPS error (code ${err.code}): ${err.message}`);
+            resolve(null);
+          },
+          { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+        );
+      });
+
+      if (highAccResult) return finalize(highAccResult);
+
+      const lowAccResult = await new Promise<UserLocation | null>((resolve) => {
+        console.log('[Location] Trying Browser low-accuracy GPS...');
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            console.log('[Location] Browser low-accuracy GPS:', pos.coords.latitude, pos.coords.longitude);
+            resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, source: 'gps' });
+          },
+          (err) => {
+            console.warn(`[Location] Browser low-accuracy GPS error (code ${err.code}): ${err.message}`);
+            resolve(null);
+          },
+          { enableHighAccuracy: false, timeout: 5000, maximumAge: 120000 }
+        );
+      });
+
+      if (lowAccResult) return finalize(lowAccResult);
+    }
   }
 
-  // ── Final fallback: IP geolocation ──
-  console.log('[Location] All GPS methods failed — falling back to IP geolocation');
-  return fetchIpLocation();
+  // ── 5. Final fallback: IP geolocation, then Nagpur default only if offline ──
+  console.log('[Location] GPS unavailable — falling back to IP geolocation');
+  const ipLoc = await fetchIpLocation();
+  if (ipLoc) return finalize(ipLoc);
+
+  console.warn('[Location] All GPS and IP providers failed, using Nagpur fallback');
+  resolved = true;
+  if (interimTimer) clearTimeout(interimTimer);
+  return FALLBACK;
 };
 
 /** Read a fresh device fix for geofenced evidence; never use a pinned city or IP fallback. */
@@ -220,7 +306,17 @@ api.interceptors.request.use((config) => {
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
-  console.log(`[API Req] ${config.method?.toUpperCase()} ${config.url}`, config);
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+    // Set Content-Type to false so Axios neither serializes FormData as JSON
+    // nor falls back to defaults.headers.post['Content-Type'] ('application/x-www-form-urlencoded').
+    // Browser XHR and CapacitorHttp will both auto-generate multipart/form-data + boundary.
+    if (config.headers && typeof (config.headers as any).set === 'function') {
+      (config.headers as any).set('Content-Type', false);
+    } else if (config.headers) {
+      (config.headers as any)['Content-Type'] = false;
+    }
+  }
+  console.log(`[API Req] ${config.method?.toUpperCase()} ${config.url}`);
   return config;
 }, (error) => {
   console.error('[API Req Error]', error);
@@ -229,7 +325,7 @@ api.interceptors.request.use((config) => {
 
 // Response interceptor for LOGGING
 api.interceptors.response.use((response) => {
-  console.log(`[API Res] ${response.status} ${response.config.url}`, response.data);
+  console.log(`[API Res] ${response.status} ${response.config.url}`);
   return response;
 }, (error) => {
   console.error('[API Res Error]', error.response?.status, error.message, error.response?.data);
@@ -237,6 +333,9 @@ api.interceptors.response.use((response) => {
     if (localStorage.getItem('ks_token')) {
       console.warn('[API Auth] 401 Unauthorized: removing stale token');
       localStorage.removeItem('ks_token');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kd-auth-expired'));
     }
   }
   return Promise.reject(error);
@@ -246,7 +345,8 @@ export const authService = {
   sendOtp: async (phone: string) => {
     const response = await resilientDispatcher.execute(
       () => api.post('/auth/send-otp', { phone }),
-      { priority: PriorityLevel.HIGH, maxRetries: 3, initialDelayMs: 1500 }
+      // A lost response can still mean the SMS was sent. Let the user retry explicitly.
+      { priority: PriorityLevel.HIGH, maxRetries: 0 }
     );
     return response.data;
   },
@@ -417,33 +517,121 @@ export const financeService = {
   }
 };
 
+const isCompleteWeatherPayload = (data: any): boolean => {
+  return Boolean(
+    data?.current &&
+    Array.isArray(data?.hourly?.time) &&
+    data.hourly.time.length >= 12 &&
+    Array.isArray(data?.daily?.time) &&
+    data.daily.time.length >= 7
+  );
+};
+
+const normalizeWeatherPayload = (data: any, lat: number, lng: number) => {
+  if (!data || !data.current) return data;
+  const normalized = { ...data };
+  normalized.latitude = normalized.latitude ?? lat;
+  normalized.longitude = normalized.longitude ?? lng;
+
+  // Ensure hourly.time is always populated even when older backend fallback responses omit it
+  if (normalized.hourly && (!Array.isArray(normalized.hourly.time) || normalized.hourly.time.length === 0)) {
+    const temps = Array.isArray(normalized.hourly.temperature_2m) ? normalized.hourly.temperature_2m : [];
+    const len = Math.min(temps.length || 24, 48);
+    const baseHour = new Date();
+    baseHour.setMinutes(0, 0, 0);
+    normalized.hourly = {
+      ...normalized.hourly,
+      time: Array.from({ length: len }, (_, i) => {
+        const dt = new Date(baseHour.getTime() + i * 3600 * 1000);
+        const yyyy = dt.getFullYear();
+        const mm = String(dt.getMonth() + 1).padStart(2, '0');
+        const dd = String(dt.getDate()).padStart(2, '0');
+        const hh = String(dt.getHours()).padStart(2, '0');
+        return `${yyyy}-${mm}-${dd}T${hh}:00`;
+      }),
+    };
+  }
+  return normalized;
+};
+
+const fetchOpenMeteoDirect = async (lat: number, lng: number) => {
+  const url =
+    `https://api.open-meteo.com/v1/forecast` +
+    `?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lng)}` +
+    `&current=temperature_2m,relative_humidity_2m,apparent_temperature,rain,precipitation,weather_code,is_day,wind_speed_10m,wind_direction_10m,surface_pressure,cloud_cover,visibility,uv_index,dew_point_2m,soil_temperature_0cm` +
+    `&hourly=temperature_2m,weather_code,precipitation_probability,apparent_temperature,wind_speed_10m,visibility,is_day,relative_humidity_2m` +
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant` +
+    `&timezone=auto&forecast_days=10`;
+  const resp = await axios.get(url, { timeout: 10000 });
+  if (!resp.data?.current || !resp.data?.daily) {
+    throw new Error('Open-Meteo returned incomplete data');
+  }
+  return normalizeWeatherPayload(resp.data, lat, lng);
+};
+
 export const weatherService = {
   getWeather: async (lat: number, lng: number) => {
     const cacheKey = `weather:${lat.toFixed(2)},${lng.toFixed(2)}`;
     const cached = apiResponseCache.get(cacheKey);
-    if (cached) {
+    if (cached && isCompleteWeatherPayload(cached)) {
       console.log("[LRUCache] Serving cached weather data:", cacheKey);
       return cached;
     }
 
+    let backendData: any = null;
     try {
       const response = await resilientDispatcher.execute(
-        () => api.get(`/weather/current?lat=${lat}&lng=${lng}`),
+        () => api.get(`/weather/current?lat=${lat}&lng=${lng}`, { timeout: 10000 }),
         {
           priority: PriorityLevel.HIGH,
-          maxRetries: 3,
-          initialDelayMs: 1500,
+          maxRetries: 1,
+          timeoutMs: 10000,
+          initialDelayMs: 800,
         }
       );
-      apiResponseCache.put(cacheKey, response.data, { ttlMs: 10 * 60 * 1000 });
-      return response.data;
+      backendData = normalizeWeatherPayload(response.data, lat, lng);
+      if (isCompleteWeatherPayload(backendData)) {
+        apiResponseCache.put(cacheKey, backendData, { ttlMs: 10 * 60 * 1000 });
+        return backendData;
+      }
+      console.warn("[WeatherService] Backend returned partial/fallback weather; trying direct Open-Meteo");
     } catch (err: any) {
-      console.warn("[WeatherService] Resilient fetch failed:", err?.message || err);
-      // Return expired cache if available
-      const fallbackCached = apiResponseCache.get(cacheKey);
-      if (fallbackCached) return fallbackCached;
-      throw err;
+      console.warn("[WeatherService] Backend weather fetch failed, trying direct Open-Meteo:", err?.message || err);
     }
+
+    try {
+      const directData = await fetchOpenMeteoDirect(lat, lng);
+      apiResponseCache.put(cacheKey, directData, { ttlMs: 10 * 60 * 1000 });
+      return directData;
+    } catch (directErr: any) {
+      console.warn("[WeatherService] Direct Open-Meteo failed:", directErr?.message || directErr);
+      if (backendData) {
+        apiResponseCache.put(cacheKey, backendData, { ttlMs: 3 * 60 * 1000 });
+        return backendData;
+      }
+      const fallbackCached = apiResponseCache.get(cacheKey);
+      if (fallbackCached) return normalizeWeatherPayload(fallbackCached, lat, lng);
+      throw directErr;
+    }
+  },
+  getAirQuality: async (lat: number, lng: number) => {
+    try {
+      const response = await api.get(`/weather/airquality`, { params: { lat, lng }, timeout: 8000 });
+      if (response.data && response.data.aqi !== undefined) return response.data;
+    } catch {
+      // Fall through to direct Open-Meteo Air Quality API
+    }
+    const url =
+      `https://air-quality-api.open-meteo.com/v1/air-quality` +
+      `?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lng)}` +
+      `&current=pm10,pm2_5,us_aqi&timezone=auto`;
+    const resp = await axios.get(url, { timeout: 8000 });
+    const aqi = Math.round(resp.data?.current?.us_aqi ?? 0);
+    const pm2_5 = Math.round((resp.data?.current?.pm2_5 ?? 0) * 10) / 10;
+    const pm10 = Math.round((resp.data?.current?.pm10 ?? 0) * 10) / 10;
+    const label = aqi <= 50 ? 'Good' : aqi <= 100 ? 'Moderate' : aqi <= 150 ? 'Unhealthy for Sensitive' : aqi <= 200 ? 'Unhealthy' : aqi <= 300 ? 'Very Unhealthy' : 'Hazardous';
+    const color = aqi <= 50 ? '#4ade80' : aqi <= 100 ? '#facc15' : aqi <= 150 ? '#fb923c' : aqi <= 200 ? '#f87171' : aqi <= 300 ? '#c084fc' : '#be185d';
+    return { aqi, pm2_5, pm10, label, color };
   },
   searchCity: async (query: string) => {
     const response = await api.get<{ id: number, name: string, country: string, latitude: number, longitude: number }[]>('/weather/search', { params: { query } });
@@ -582,9 +770,10 @@ export const carbonService = {
     const response = await api.delete(`/carbon/projects/${projectId}`);
     return response.data;
   },
-  uploadEvidence: async (projectId: number, data: any) => {
+  uploadEvidence: async (projectId: number, data: FormData) => {
     const response = await api.post(`/carbon/${projectId}/evidence`, data, {
-      headers: { 'Content-Type': 'multipart/form-data' },
+      headers: { 'Content-Type': false as any },
+      timeout: 90000,
     });
     return response.data;
   },
@@ -601,7 +790,9 @@ export const carbonService = {
     formData.append('period_start', data.period_start);
     formData.append('period_end', data.period_end);
     formData.append('farmer_report_note', data.farmer_report_note || '');
-    const response = await api.post(`/carbon/projects/${projectId}/submit-monitoring-report`, formData);
+    const response = await api.post(`/carbon/projects/${projectId}/submit-monitoring-report`, formData, {
+      headers: { 'Content-Type': false as any },
+    });
     return response.data;
   },
   confirmAllocation: async (projectId: number, accepted: boolean) => {
@@ -610,6 +801,44 @@ export const carbonService = {
   },
   getWallet: async () => {
     const response = await api.get('/carbon/wallet');
+    return response.data;
+  },
+  getMyTokens: async () => {
+    const response = await api.get('/carbon/my-tokens');
+    return response.data;
+  },
+  getTransactions: async () => {
+    const response = await api.get('/carbon/transactions');
+    return response.data;
+  },
+  getPayoutAccount: async () => {
+    const response = await api.get('/carbon/payout-account');
+    return response.data;
+  },
+  savePayoutAccount: async (data: {
+    account_holder_name?: string;
+    preferred_method: 'UPI' | 'Bank';
+    upi_id?: string;
+    bank_name?: string;
+    bank_account_number?: string;
+    ifsc_code?: string;
+  }) => {
+    const response = await api.put('/carbon/payout-account', data);
+    return response.data;
+  },
+  quickSellCredits: async (
+    projectId: number,
+    data: {
+      quantity_tco2e?: number;
+      price_per_tco2e_inr?: number;
+      buyer_name?: string;
+      payment_method?: string;
+    } = {}
+  ) => {
+    const response = await api.post('/marketplace/quick-sell', {
+      project_id: projectId,
+      ...data,
+    });
     return response.data;
   },
 

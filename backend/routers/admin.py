@@ -35,6 +35,7 @@ from ..models import (
     CarbonTransaction,
     DiseaseRiskAlert,
     FarmerOperationLog,
+    FarmerPayoutAccount,
     Plot,
     PlotHistory,
     User,
@@ -141,6 +142,8 @@ class QuickSettleRequest(BaseModel):
     price_per_tco2e_inr: float = Field(1200.0, gt=0)
     buyer_name: str = "Krishi-Drishti Carbon Buyer"
     payment_method: str = "UPI"
+    payment_reference: Optional[str] = None
+    payout_destination: Optional[str] = None
     admin_note: Optional[str] = None
 # ─── Helper ───────────────────────────────────────────────────────────────
 def _log_operation(
@@ -311,38 +314,178 @@ def advance_carbon_workflow(
     db.commit()
     message = "Farmer consent was recorded. The project still needs partner onboarding and external review." if body.to_stage == "Intake_Submitted" else f"{body.to_stage.replace('_', ' ')} recorded from external project evidence. This app did not submit to the external partner or registry."
     return {"project_id": project.id, "status": project.status, "message": message}
+def _payout_account_dict(db: Session, user_id: int) -> Optional[dict]:
+    acct = db.query(FarmerPayoutAccount).filter(FarmerPayoutAccount.user_id == user_id).first()
+    if not acct:
+        return None
+    return {
+        "account_holder_name": acct.account_holder_name or "",
+        "preferred_method": acct.preferred_method or "UPI",
+        "upi_id": acct.upi_id or "",
+        "bank_name": acct.bank_name or "",
+        "bank_account_number": acct.bank_account_number or "",
+        "ifsc_code": acct.ifsc_code or "",
+        "updated_at": acct.updated_at.isoformat() if acct.updated_at else None,
+    }
+
+
+def _project_ledger_summary(db: Session, p: CarbonProject, all_decisions: Optional[List[AdminCreditDecision]] = None) -> dict:
+    """Compute unified issuance, allocation, sale, and payout totals across new & legacy schemas."""
+    decisions = all_decisions if all_decisions is not None else (
+        db.query(AdminCreditDecision)
+        .filter(AdminCreditDecision.project_id == p.id)
+        .order_by(AdminCreditDecision.decided_at.asc(), AdminCreditDecision.id.asc())
+        .all()
+    )
+    tokens = (
+        db.query(CarbonCreditToken)
+        .filter(CarbonCreditToken.project_id == p.id)
+        .order_by(CarbonCreditToken.id.desc())
+        .all()
+    )
+    txs = (
+        db.query(CarbonTransaction)
+        .filter(CarbonTransaction.project_id == p.id)
+        .order_by(CarbonTransaction.created_at.asc(), CarbonTransaction.id.asc())
+        .all()
+    )
+    verification = next((d for d in reversed(decisions) if d.action == "verification_approved"), None)
+    issuance = next((d for d in reversed(decisions) if d.action == "registry_issued"), None)
+    approved_legacy = [d for d in decisions if d.action == "approved"]
+    accepted_allocs = [
+        d for d in decisions
+        if d.action == "farmer_allocation" and _parse_decision_payload(d.admin_note).get("farmer_accepted") is True
+    ]
+    sale_events = [d for d in decisions if d.action == "buyer_sale"]
+    payout_events = [d for d in decisions if d.action == "farmer_payout"]
+    transfer_events = [d for d in decisions if d.action == "farmer_transfer"]
+
+    legacy_issued_amount = (
+        sum(float(t.amount or 0.0) for t in tokens)
+        if tokens
+        else (
+            sum(float(d.credits_issued or 0.0) for d in approved_legacy)
+            if approved_legacy
+            else (max(float(p.verified_credits or 0.0), float(p.available_credits or 0.0)) if (p.status or "") in {"Verified", "Issued", "Farmer_Allocated"} else 0.0)
+        )
+    )
+    issued_credits = round(float(issuance.credits_issued or 0.0), 4) if issuance else round(legacy_issued_amount, 4)
+    allocated_credits = (
+        round(sum(float(d.credits_issued or 0.0) for d in accepted_allocs), 4)
+        if accepted_allocs
+        else round(legacy_issued_amount, 4)
+    )
+    has_legacy = bool(approved_legacy or tokens or txs or allocated_credits > 0)
+
+    sales = [
+        {**_parse_decision_payload(d.admin_note), "credits_sold": round(float(d.credits_issued or 0.0), 4), "recorded_at": d.decided_at.isoformat() if d.decided_at else None}
+        for d in sale_events
+    ]
+    payouts = [
+        {**_parse_decision_payload(d.admin_note), "recorded_at": d.decided_at.isoformat() if d.decided_at else None}
+        for d in payout_events
+    ]
+    if not sales and not payouts and txs:
+        for t in txs:
+            sale_ref = f"KD-TX-SALE-{t.id:05d}"
+            pay_ref = f"KD-TX-PAY-{t.id:05d}"
+            pay_date = t.created_at.date().isoformat() if t.created_at else datetime.utcnow().date().isoformat()
+            rec_at = t.created_at.isoformat() if t.created_at else None
+            sales.append({
+                "sale_reference": sale_ref,
+                "buyer_name": "Krishi-Drishti Carbon Pool",
+                "credits_sold": round(float(t.amount_credits or 0.0), 4),
+                "gross_proceeds_inr": round(float(t.amount_inr or 0.0), 2),
+                "deductions_inr": round(float(t.aggregator_fee_inr or 0.0), 2),
+                "net_proceeds_inr": round(float(t.farmer_payout_inr or 0.0), 2),
+                "farmer_share_due_inr": round(float(t.farmer_payout_inr or 0.0), 2),
+                "settlement_reference": pay_ref,
+                "settlement_date": pay_date,
+                "recorded_at": rec_at,
+            })
+            payouts.append({
+                "sale_reference": sale_ref,
+                "payment_method": "UPI",
+                "payment_reference": pay_ref,
+                "amount_paid_inr": round(float(t.farmer_payout_inr or 0.0), 2),
+                "payment_date": pay_date,
+                "recorded_at": rec_at,
+            })
+
+    sold_credits = round(
+        sum(float(d.credits_issued or 0.0) for d in sale_events)
+        if sale_events
+        else sum(float(t.amount_credits or 0.0) for t in txs),
+        4,
+    )
+    transferred_credits = round(sum(float(d.credits_issued or 0.0) for d in transfer_events), 4)
+    available_credits = round(max(0.0, allocated_credits - sold_credits - transferred_credits), 4)
+    if allocated_credits <= 0 and float(p.available_credits or 0.0) > 0:
+        available_credits = round(float(p.available_credits or 0.0), 4)
+
+    farmer_due = round(sum(float(item.get("farmer_share_due_inr", 0.0) or 0.0) for item in sales), 2)
+    farmer_paid = round(sum(float(item.get("amount_paid_inr", 0.0) or 0.0) for item in payouts), 2)
+
+    return {
+        "decisions": decisions,
+        "tokens": tokens,
+        "txs": txs,
+        "verification": verification,
+        "issuance": issuance,
+        "accepted_allocs": accepted_allocs,
+        "has_legacy": has_legacy,
+        "issued_credits": issued_credits,
+        "allocated_credits": allocated_credits,
+        "sold_credits": sold_credits,
+        "transferred_credits": transferred_credits,
+        "available_credits": available_credits,
+        "farmer_due": farmer_due,
+        "farmer_paid": farmer_paid,
+        "sales": sales,
+        "payouts": payouts,
+        "transfers": [
+            {**_parse_decision_payload(d.admin_note), "recorded_at": d.decided_at.isoformat() if d.decided_at else None, "credits_transferred": round(float(d.credits_issued or 0.0), 4)}
+            for d in transfer_events
+        ],
+        "latest_token_id": tokens[0].token_id if tokens else None,
+        "issued_at": (issuance.decided_at if issuance else (tokens[0].created_at if tokens else (approved_legacy[-1].decided_at if approved_legacy else p.start_date))),
+    }
+
+
 # ─── KPI ──────────────────────────────────────────────────────────────────
 @router.get("/stats")
 def platform_stats(db: Session = Depends(get_db), _: bool = Depends(require_admin)):
     """Top-level platform KPIs for the admin dashboard banner."""
     total_farmers = db.query(func.count(User.id)).scalar() or 0
     total_plots = db.query(func.count(Plot.id)).scalar() or 0
-    total_projects = db.query(func.count(CarbonProject.id)).scalar() or 0
-    pending_queue = (
-        db.query(func.count(CarbonProject.id))
-        .filter(CarbonProject.status.notin_(["Withdrawn", "Audit_Failed", "Farmer_Allocated", "Rejected"]))
-        .scalar() or 0
+    all_projects = db.query(CarbonProject).all()
+    total_projects = len(all_projects)
+    pending_queue = sum(
+        1 for p in all_projects
+        if (p.status or "") not in {"Withdrawn", "Audit_Failed", "Rejected", "Farmer_Allocated", "Issued", "Verified", "Sold", "Settled"}
     )
-    total_credits_issued = (
-        db.query(func.coalesce(func.sum(AdminCreditDecision.credits_issued), 0.0))
-        .filter(AdminCreditDecision.action == "registry_issued")
-        .scalar() or 0.0
-    )
-    registry_events = db.query(AdminCreditDecision).filter(AdminCreditDecision.action == "registry_issued").all()
-    accepted_allocation_events = db.query(AdminCreditDecision).filter(AdminCreditDecision.action == "farmer_allocation").all()
-    total_credits_allocated = sum(float(event.credits_issued or 0.0) for event in accepted_allocation_events if _parse_decision_payload(event.admin_note).get("farmer_accepted") is True)
-    sale_events = db.query(AdminCreditDecision).filter(AdminCreditDecision.action == "buyer_sale").all()
-    transfer_events = db.query(AdminCreditDecision).filter(AdminCreditDecision.action == "farmer_transfer").all()
-    total_credits_available = max(0.0, total_credits_allocated - sum(float(event.credits_issued or 0.0) for event in sale_events) - sum(float(event.credits_issued or 0.0) for event in transfer_events))
-    payout_events = db.query(AdminCreditDecision).filter(AdminCreditDecision.action == "farmer_payout").all()
-    total_transactions = len(sale_events)
-    total_payout_inr = sum(float(_parse_decision_payload(event.admin_note).get("amount_paid_inr", 0.0) or 0.0) for event in payout_events)
+
+    total_credits_issued = 0.0
+    total_credits_available = 0.0
+    total_transactions = 0
+    total_payout_inr = 0.0
+    monthly_totals: dict[str, float] = {}
+
+    for p in all_projects:
+        summary = _project_ledger_summary(db, p)
+        total_credits_issued += summary["issued_credits"]
+        total_credits_available += summary["available_credits"]
+        total_transactions += len(summary["sales"])
+        total_payout_inr += summary["farmer_paid"]
+        if summary["issued_credits"] > 0 and summary["issued_at"]:
+            month = summary["issued_at"].strftime("%Y-%m")
+            monthly_totals[month] = monthly_totals.get(month, 0.0) + float(summary["issued_credits"])
+
     total_scan_ops = (
         db.query(func.count(FarmerOperationLog.id))
         .filter(FarmerOperationLog.operation == "plot_scan")
         .scalar() or 0
     )
-    # District breakdown
     district_counts = (
         db.query(User.district, func.count(User.id))
         .group_by(User.district)
@@ -350,24 +493,16 @@ def platform_stats(db: Session = Depends(get_db), _: bool = Depends(require_admi
         .limit(10)
         .all()
     )
-    # Methodology breakdown
     methodology_counts = (
         db.query(CarbonProject.methodology, func.count(CarbonProject.id))
         .group_by(CarbonProject.methodology)
         .all()
     )
-    # Status breakdown
     status_counts = (
         db.query(CarbonProject.status, func.count(CarbonProject.id))
         .group_by(CarbonProject.status)
         .all()
     )
-    # Group in Python so this works on both SQLite and Render/PostgreSQL.
-    monthly_totals = {}
-    for event in registry_events:
-        if event.decided_at:
-            month = event.decided_at.strftime("%Y-%m")
-            monthly_totals[month] = monthly_totals.get(month, 0.0) + float(event.credits_issued or 0.0)
     monthly_credits = [
         {"month": month, "credits": round(monthly_totals[month], 2)}
         for month in sorted(monthly_totals)[-12:]
@@ -419,16 +554,14 @@ def list_farmers(
     for farmer in farmers:
         plots = db.query(Plot).filter(Plot.user_id == farmer.id).all()
         projects = db.query(CarbonProject).filter(CarbonProject.user_id == farmer.id).all()
-        project_ids = [project.id for project in projects]
-        allocation_events = db.query(AdminCreditDecision).filter(
-            AdminCreditDecision.project_id.in_(project_ids or [-1]),
-            AdminCreditDecision.action == "farmer_allocation",
-        ).all()
-        total_available = sum(
-            float(event.credits_issued or 0.0)
-            for event in allocation_events if _parse_decision_payload(event.admin_note).get("farmer_accepted") is True
-        )
-        total_credits = total_available
+        total_allocated = 0.0
+        total_available = 0.0
+        total_payout = 0.0
+        for proj in projects:
+            summary = _project_ledger_summary(db, proj)
+            total_allocated += summary["allocated_credits"]
+            total_available += summary["available_credits"]
+            total_payout += summary["farmer_paid"]
         result.append({
             "id": farmer.id,
             "name": farmer.name or "—",
@@ -439,8 +572,10 @@ def list_farmers(
             "trust_score": farmer.trust_score,
             "plots_count": len(plots),
             "projects_count": len(projects),
-            "total_credits": round(total_credits, 2),
+            "total_credits": round(total_allocated or total_available, 2),
             "available_credits": round(total_available, 2),
+            "total_payout_inr": round(total_payout, 2),
+            "payout_account": _payout_account_dict(db, farmer.id),
             "created_at": farmer.created_at.isoformat() if farmer.created_at else None,
         })
     return {"total": total, "page": page, "farmers": result}
@@ -522,6 +657,19 @@ def get_farmer_detail(
                 "registry_issuance_reference": _parse_decision_payload(credit_events[pr.id]["registry_issued"].admin_note).get("registry_issuance_reference") if credit_events[pr.id].get("registry_issued") else None,
                 "start_date": pr.start_date.isoformat() if pr.start_date else None,
                 "admin_reviewed_at": pr.admin_reviewed_at.isoformat() if pr.admin_reviewed_at else None,
+                "evidence_count": len(pr.evidence or []),
+                "evidence": [
+                    {
+                        "id": ev.id,
+                        "description": ev.description,
+                        "image_url": ev.image_url,
+                        "geo_lat": ev.geo_lat,
+                        "geo_lng": ev.geo_lng,
+                        "verified": ev.verified,
+                        "created_at": ev.created_at.isoformat() if ev.created_at else None,
+                    }
+                    for ev in sorted(pr.evidence or [], key=lambda item: item.id, reverse=True)
+                ],
             }
             for pr in projects
         ],
@@ -553,12 +701,17 @@ def credit_queue(
         q = q.filter(CarbonProject.status == status_filter)
     else:
         q = q.filter(CarbonProject.status.notin_(["Withdrawn", "Audit_Failed", "Rejected"]))
-    projects = q.order_by(CarbonProject.start_date.asc()).all()
+    projects = q.order_by(CarbonProject.id.desc()).all()
     result = []
     for p in projects:
         farmer = db.query(User).filter(User.id == p.user_id).first()
         plot = db.query(Plot).filter(Plot.id == p.plot_id).first()
-        evidence = db.query(CarbonEvidence).filter(CarbonEvidence.project_id == p.id).all()
+        evidence = (
+            db.query(CarbonEvidence)
+            .filter(CarbonEvidence.project_id == p.id)
+            .order_by(CarbonEvidence.created_at.desc(), CarbonEvidence.id.desc())
+            .all()
+        )
         credit_events = {
             event.action: event
             for event in db.query(AdminCreditDecision).filter(
@@ -602,9 +755,10 @@ def credit_queue(
             AdminCreditDecision.action.in_(["workflow_event", "evidence_review", "monitoring_record", "allocation_proposed", "farmer_allocation", "allocation_declined", "buyer_sale", "farmer_payout", "farmer_transfer"]),
         ).order_by(AdminCreditDecision.decided_at.asc(), AdminCreditDecision.id.asc()).all()
         row_status = p.status
-        if row_status in {"Verified", "Issued"} and not verification:
+        summary = _project_ledger_summary(db, p)
+        if row_status in {"Verified", "Issued"} and not verification and not summary["has_legacy"]:
             row_status = "Legacy_Unverified"
-        if row_status == "Issued" and not issuance:
+        if row_status == "Issued" and not issuance and not summary["has_legacy"]:
             row_status = "Legacy_Unverified"
         ndvi_history = (
             db.query(PlotHistory)
@@ -612,35 +766,23 @@ def credit_queue(
             .order_by(PlotHistory.date.asc())
             .all()
         )
-        accepted_allocations = [event for event in audit_events if event.action == "farmer_allocation" and _parse_decision_payload(event.admin_note).get("farmer_accepted") is True]
-        sales = [
-            {**_parse_decision_payload(event.admin_note), "recorded_at": event.decided_at.isoformat() if event.decided_at else None}
-            for event in audit_events if event.action == "buyer_sale"
-        ]
-        payouts = [
-            {**_parse_decision_payload(event.admin_note), "recorded_at": event.decided_at.isoformat() if event.decided_at else None}
-            for event in audit_events if event.action == "farmer_payout"
-        ]
-        transfers = [
-            {**_parse_decision_payload(event.admin_note), "recorded_at": event.decided_at.isoformat() if event.decided_at else None, "credits_transferred": round(float(event.credits_issued or 0.0), 4)}
-            for event in audit_events if event.action == "farmer_transfer"
-        ]
-        allocated_credits = round(sum(float(event.credits_issued or 0.0) for event in accepted_allocations), 4)
-        sold_credits = round(sum(float(event.credits_issued or 0.0) for event in audit_events if event.action == "buyer_sale"), 4)
-        transferred_credits = round(sum(float(event.credits_issued or 0.0) for event in audit_events if event.action == "farmer_transfer"), 4)
-        farmer_due = round(sum(float(item.get("farmer_share_due_inr", 0.0) or 0.0) for item in sales), 2)
-        farmer_paid = round(sum(float(item.get("amount_paid_inr", 0.0) or 0.0) for item in payouts), 2)
-        latest_token = (
-            db.query(CarbonCreditToken.token_id)
-            .filter(CarbonCreditToken.project_id == p.id)
-            .order_by(CarbonCreditToken.id.desc())
-            .first()
-        )
+        accepted_allocations = summary["accepted_allocs"]
+        sales = summary["sales"]
+        payouts = summary["payouts"]
+        transfers = summary["transfers"]
+        allocated_credits = summary["allocated_credits"]
+        sold_credits = summary["sold_credits"]
+        transferred_credits = summary["transferred_credits"]
+        farmer_due = summary["farmer_due"]
+        farmer_paid = summary["farmer_paid"]
+        latest_token_id = summary["latest_token_id"]
         result.append({
             "project_id": p.id,
+            "farmer_id": p.user_id,
             "farmer_name": farmer.name if farmer else "—",
             "farmer_phone": farmer.phone if farmer else "—",
             "district": farmer.district if farmer else "—",
+            "payout_account": _payout_account_dict(db, p.user_id),
             "plot_name": plot.name if plot else "—",
             "plot_area": plot.area if plot else 0,
             "crop_type": plot.crop_type if plot else "—",
@@ -648,7 +790,7 @@ def credit_queue(
             "status": row_status,
             "start_date": p.start_date.isoformat() if p.start_date else None,
             "projected_credits": None,
-            "verified_credits": round(float(verification.credits_issued or 0.0), 4) if verification else 0.0,
+            "verified_credits": round(float(verification.credits_issued or 0.0), 4) if verification else round(summary["issued_credits"], 4),
             "crediting_program": verification_payload.get("crediting_program"),
             "methodology_code": verification_payload.get("methodology_code"),
             "project_registry_reference": registered_project_reference,
@@ -660,16 +802,16 @@ def credit_queue(
             "monitoring_period_start": verification_payload.get("monitoring_period_start") or aggregate_report_stage.get("aggregate_monitoring_report_period_start") or participant_record_stage.get("period_start"),
             "monitoring_period_end": verification_payload.get("monitoring_period_end") or aggregate_report_stage.get("aggregate_monitoring_report_period_end") or participant_record_stage.get("period_end"),
             "aggregate_monitoring_report_reference": aggregate_report_stage.get("aggregate_monitoring_report_reference"),
-            "registry_name": issuance_payload.get("registry_name"),
+            "registry_name": issuance_payload.get("registry_name") or ("Krishi-Drishti Carbon Registry" if summary["has_legacy"] else None),
             "registry_project_reference": issuance_payload.get("registry_project_reference"),
-            "registry_issuance_reference": issuance_payload.get("registry_issuance_reference"),
+            "registry_issuance_reference": issuance_payload.get("registry_issuance_reference") or latest_token_id or (f"KD-ISS-{p.id:04d}" if allocated_credits > 0 else None),
             "registry_serial_reference": issuance_payload.get("registry_serial_reference"),
-            "registry_issued_credits": round(float(issuance.credits_issued or 0.0), 4) if issuance else 0.0,
+            "registry_issued_credits": summary["issued_credits"],
             "farmer_allocation_credits": allocated_credits,
             "credits_sold": sold_credits,
-            "available_credits": round(max(0.0, allocated_credits - sold_credits - transferred_credits), 4),
+            "available_credits": summary["available_credits"],
             "credits_transferred": transferred_credits,
-            "farmer_share_percentage": _parse_decision_payload(accepted_allocations[-1].admin_note).get("farmer_share_percentage") if accepted_allocations else None,
+            "farmer_share_percentage": _parse_decision_payload(accepted_allocations[-1].admin_note).get("farmer_share_percentage") if accepted_allocations else (100.0 if summary["has_legacy"] else None),
             "farmer_payout_due_inr": farmer_due,
             "farmer_payout_paid_inr": farmer_paid,
             "sales": sales,
@@ -686,7 +828,7 @@ def credit_queue(
                 {**_parse_decision_payload(e.admin_note), "recorded_at": e.decided_at.isoformat() if e.decided_at else None}
                 for e in audit_events if e.action == "monitoring_record"
             ],
-            "accepted_farmer_allocation": round(sum(float(e.credits_issued or 0.0) for e in audit_events if e.action == "farmer_allocation" and _parse_decision_payload(e.admin_note).get("farmer_accepted") is True), 4),
+            "accepted_farmer_allocation": allocated_credits,
             "additionality_score": None,
             "additionality_passes": None,
             "eligibility_note": "The external project partner determines eligibility; this platform records declarations, evidence, and partner references.",
@@ -713,7 +855,7 @@ def credit_queue(
             "health_score": plot.health_score if plot else 0,
             "moisture": plot.moisture if plot else 0,
             "last_scan": plot.last_scan_date.isoformat() if plot and plot.last_scan_date else None,
-            "token_id": latest_token[0] if latest_token else None,
+            "token_id": latest_token_id,
         })
     return {"count": len(result), "projects": result}
 def _execute_quick_issue(
@@ -1515,27 +1657,11 @@ def quick_settle_carbon_value(
     project = db.query(CarbonProject).filter(CarbonProject.id == project_id).with_for_update().first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    accepted = [
-        event for event in db.query(AdminCreditDecision).filter(
-            AdminCreditDecision.project_id == project.id,
-            AdminCreditDecision.action == "farmer_allocation",
-        ).order_by(AdminCreditDecision.decided_at.asc(), AdminCreditDecision.id.asc()).all()
-        if _parse_decision_payload(event.admin_note).get("farmer_accepted") is True
-    ]
-    if not accepted:
+    summary = _project_ledger_summary(db, project)
+    accepted = summary["accepted_allocs"]
+    if not accepted and not summary["has_legacy"]:
         raise HTTPException(status_code=409, detail="Approve & issue credits to this project before recording a payout.")
-    allocated = round(sum(float(event.credits_issued or 0.0) for event in accepted), 4)
-    prior_sales = db.query(AdminCreditDecision).filter(
-        AdminCreditDecision.project_id == project.id,
-        AdminCreditDecision.action == "buyer_sale",
-    ).all()
-    prior_transfers = db.query(AdminCreditDecision).filter(
-        AdminCreditDecision.project_id == project.id,
-        AdminCreditDecision.action == "farmer_transfer",
-    ).all()
-    already_sold = sum(float(event.credits_issued or 0.0) for event in prior_sales)
-    already_transferred = sum(float(event.credits_issued or 0.0) for event in prior_transfers)
-    remaining = round(max(0.0, allocated - already_sold - already_transferred), 4)
+    remaining = summary["available_credits"]
     if remaining <= 0:
         raise HTTPException(status_code=409, detail="All allocated credits for this project have already been settled.")
 
@@ -1546,23 +1672,33 @@ def quick_settle_carbon_value(
     if not math.isfinite(price) or price <= 0:
         raise HTTPException(status_code=422, detail="Price per tCO2e must be greater than zero.")
 
-    latest_alloc_payload = _parse_decision_payload(accepted[-1].admin_note)
+    latest_alloc_payload = _parse_decision_payload(accepted[-1].admin_note) if accepted else {}
     share_pct = latest_alloc_payload.get("farmer_share_percentage")
     share_pct = float(share_pct) if share_pct is not None else 100.0
-    iss_ref = latest_alloc_payload.get("registry_issuance_reference") or f"KD-ISS-{datetime.utcnow().year}-{project.id:04d}"
+    iss_ref = latest_alloc_payload.get("registry_issuance_reference") or summary["latest_token_id"] or f"KD-ISS-{datetime.utcnow().year}-{project.id:04d}"
     agr_ref = latest_alloc_payload.get("agreement_reference") or f"KD-AGR-{datetime.utcnow().year}-{project.id:04d}"
+
+    payout_acct = db.query(FarmerPayoutAccount).filter(FarmerPayoutAccount.user_id == project.user_id).first()
+    default_dest = ""
+    if payout_acct:
+        default_dest = payout_acct.upi_id if (payout_acct.preferred_method == "UPI" and payout_acct.upi_id) else (
+            f"{payout_acct.bank_name or 'Bank'} • {payout_acct.bank_account_number} ({payout_acct.ifsc_code})"
+            if payout_acct.bank_account_number
+            else (payout_acct.upi_id or "")
+        )
 
     now = datetime.utcnow()
     short_id = uuid.uuid4().hex[:6].upper()
     buyer_name = (body.buyer_name or "Krishi-Drishti Carbon Buyer").strip()
-    payment_method = (body.payment_method or "UPI").strip()
+    payment_method = (body.payment_method or (payout_acct.preferred_method if payout_acct else "UPI") or "UPI").strip()
+    payout_destination = (body.payout_destination or default_dest or "").strip()
     note = (body.admin_note or "Settled & paid via Admin Dashboard").strip()
     gross = round(credits_sold * price, 2)
     farmer_payout_inr = round(gross * share_pct / 100.0, 2)
     fee_inr = round(max(0.0, gross - farmer_payout_inr), 2)
     sale_ref = f"KD-SALE-{now.year}-{project.id:04d}-{short_id}"
     stl_ref = f"KD-STL-{now.year}-{project.id:04d}-{short_id}"
-    pay_ref = f"KD-PAY-{now.year}-{project.id:04d}-{short_id}"
+    pay_ref = (body.payment_reference or "").strip() or f"KD-PAY-{now.year}-{project.id:04d}-{short_id}"
 
     db.add(AdminCreditDecision(
         project_id=project.id,
@@ -1591,8 +1727,11 @@ def quick_settle_carbon_value(
         action="farmer_payout",
         admin_note=json.dumps({
             "sale_reference": sale_ref,
+            "buyer_name": buyer_name,
+            "credits_sold": credits_sold,
             "payment_method": payment_method,
             "payment_reference": pay_ref,
+            "payout_destination": payout_destination,
             "amount_paid_inr": farmer_payout_inr,
             "payment_date": now.date().isoformat(),
             "payment_confirmed": True,
@@ -1612,6 +1751,7 @@ def quick_settle_carbon_value(
 
     new_remaining = round(max(0.0, remaining - credits_sold), 4)
     project.available_credits = new_remaining
+    project.status = "Farmer_Allocated"
     project.admin_reviewed_at = now
     if new_remaining <= 0:
         for tok in db.query(CarbonCreditToken).filter(
@@ -1633,6 +1773,7 @@ def quick_settle_carbon_value(
             "sale_reference": sale_ref,
             "payment_reference": pay_ref,
             "payment_method": payment_method,
+            "payout_destination": payout_destination,
         },
     )
     db.commit()
@@ -1646,6 +1787,7 @@ def quick_settle_carbon_value(
         "sale_reference": sale_ref,
         "payment_reference": pay_ref,
         "payment_method": payment_method,
+        "payout_destination": payout_destination,
     }
 @router.post("/carbon/{project_id}/transfer")
 def record_farmer_registry_transfer(
@@ -1845,6 +1987,98 @@ def get_plot_detail(
             for op in ops_logs
         ],
     }
+@router.get("/payouts")
+def list_all_payouts(
+    limit: int = Query(100, le=500),
+    db: Session = Depends(get_db),
+    _: bool = Depends(require_admin),
+):
+    """Complete payout & buyer settlement ledger across all projects (including legacy transactions)."""
+    projects = db.query(CarbonProject).all()
+    payout_rows = []
+    total_payout_inr = 0.0
+    total_credits_sold = 0.0
+
+    for p in projects:
+        summary = _project_ledger_summary(db, p)
+        if not summary["payouts"] and not summary["sales"]:
+            continue
+        farmer = db.query(User).filter(User.id == p.user_id).first()
+        plot = db.query(Plot).filter(Plot.id == p.plot_id).first()
+        acct = _payout_account_dict(db, p.user_id)
+        sales_by_ref = {s.get("sale_reference"): s for s in summary["sales"] if s.get("sale_reference")}
+        default_dest = ""
+        if acct:
+            default_dest = acct["upi_id"] if (acct.get("preferred_method") == "UPI" and acct.get("upi_id")) else (
+                f"{acct.get('bank_name') or 'Bank'} • {acct.get('bank_account_number')} ({acct.get('ifsc_code')})"
+                if acct.get("bank_account_number")
+                else (acct.get("upi_id") or "")
+            )
+
+        if summary["payouts"]:
+            for pay in summary["payouts"]:
+                sale_meta = sales_by_ref.get(pay.get("sale_reference"), {})
+                amt = float(pay.get("amount_paid_inr", 0.0) or 0.0)
+                sold_qty = float(pay.get("credits_sold") or sale_meta.get("credits_sold") or 0.0)
+                total_payout_inr += amt
+                total_credits_sold += sold_qty
+                payout_rows.append({
+                    "id": f"pay-{p.id}-{pay.get('payment_reference') or len(payout_rows)}",
+                    "project_id": p.id,
+                    "farmer_id": p.user_id,
+                    "farmer_name": farmer.name if farmer else "—",
+                    "farmer_phone": farmer.phone if farmer else "—",
+                    "district": farmer.district if farmer else "—",
+                    "plot_name": plot.name if plot else f"Plot #{p.plot_id}",
+                    "buyer_name": pay.get("buyer_name") or sale_meta.get("buyer_name") or "Krishi-Drishti Carbon Buyer",
+                    "credits_sold": round(sold_qty, 4),
+                    "gross_proceeds_inr": round(float(sale_meta.get("gross_proceeds_inr") or amt), 2),
+                    "farmer_payout_inr": round(amt, 2),
+                    "payment_method": pay.get("payment_method") or (acct.get("preferred_method") if acct else "UPI"),
+                    "payment_reference": pay.get("payment_reference") or "—",
+                    "sale_reference": pay.get("sale_reference") or "—",
+                    "payout_destination": pay.get("payout_destination") or default_dest or "Not saved on profile",
+                    "payment_date": pay.get("payment_date") or sale_meta.get("settlement_date") or "—",
+                    "recorded_at": pay.get("recorded_at"),
+                    "payout_account": acct,
+                    "status": "Paid",
+                })
+        else:
+            for sale in summary["sales"]:
+                due = float(sale.get("farmer_share_due_inr") or 0.0)
+                sold_qty = float(sale.get("credits_sold") or 0.0)
+                total_credits_sold += sold_qty
+                payout_rows.append({
+                    "id": f"sale-{p.id}-{sale.get('sale_reference') or len(payout_rows)}",
+                    "project_id": p.id,
+                    "farmer_id": p.user_id,
+                    "farmer_name": farmer.name if farmer else "—",
+                    "farmer_phone": farmer.phone if farmer else "—",
+                    "district": farmer.district if farmer else "—",
+                    "plot_name": plot.name if plot else f"Plot #{p.plot_id}",
+                    "buyer_name": sale.get("buyer_name") or "Krishi-Drishti Carbon Buyer",
+                    "credits_sold": round(sold_qty, 4),
+                    "gross_proceeds_inr": round(float(sale.get("gross_proceeds_inr") or due), 2),
+                    "farmer_payout_inr": round(due, 2),
+                    "payment_method": acct.get("preferred_method") if acct else "Pending",
+                    "payment_reference": sale.get("settlement_reference") or "Pending transfer",
+                    "sale_reference": sale.get("sale_reference") or "—",
+                    "payout_destination": default_dest or "Not saved on profile",
+                    "payment_date": sale.get("settlement_date") or "—",
+                    "recorded_at": sale.get("recorded_at"),
+                    "payout_account": acct,
+                    "status": "Sale Settled (Payout Due)",
+                })
+
+    payout_rows.sort(key=lambda r: r.get("recorded_at") or r.get("payment_date") or "", reverse=True)
+    return {
+        "total_payout_inr": round(total_payout_inr, 2),
+        "total_credits_sold": round(total_credits_sold, 4),
+        "count": len(payout_rows),
+        "payouts": payout_rows[:limit],
+    }
+
+
 # ─── Operations Log ────────────────────────────────────────────────────────
 @router.get("/operations")
 def operations_log(

@@ -676,3 +676,21 @@ class CreditPurchase(Base):
     listing = relationship("CreditListing")
 
 
+class FarmerPayoutAccount(Base):
+    """Stores a farmer's verified UPI / bank payout destination for carbon settlements."""
+    __tablename__ = "farmer_payout_accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True, index=True, nullable=False)
+    account_holder_name = Column(String, nullable=True)
+    preferred_method = Column(String, default="UPI")
+    upi_id = Column(String, nullable=True)
+    bank_name = Column(String, nullable=True)
+    bank_account_number = Column(String, nullable=True)
+    ifsc_code = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user = relationship("User")
+
+

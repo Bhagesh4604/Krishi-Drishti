@@ -23,6 +23,23 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 otp_store: dict[str, str] = {}
 
+
+def _phone_candidates(raw_phone: str) -> list[str]:
+    """Return canonical phone variants (raw, stripped, 10-digit, +91-prefixed) for consistent lookup."""
+    cleaned = "".join((raw_phone or "").split()).replace("-", "")
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    candidates: list[str] = []
+    for cand in (
+        cleaned,
+        raw_phone.strip() if raw_phone else "",
+        digits[-10:] if len(digits) >= 10 else "",
+        f"+91{digits[-10:]}" if len(digits) >= 10 else "",
+        f"91{digits[-10:]}" if len(digits) >= 10 else "",
+    ):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    return candidates
+
 # ---------------------------------------------------------------------------
 # SMS provider
 # ---------------------------------------------------------------------------
@@ -104,23 +121,27 @@ async def send_otp(request: LoginRequest):
     Generate an OTP and dispatch it.
 
     - In production (SMS_PROVIDER set): 4-digit OTP is generated and sent via the configured provider.
-    - In demo/development (SMS_PROVIDER unset): uses demo OTP (1234) and logs to server console.
+    - In demo/development (SMS_PROVIDER unset): generates OTP and logs to server console.
     """
     if _SMS_ENABLED:
         otp = str(random.randint(1000, 9999))
     else:
         otp = _DEMO_CODE_PRIMARY
 
-    otp_store[request.phone] = otp
+    phone_key = (request.phone or "").strip()
+    otp_store[phone_key] = otp
+    for cand in _phone_candidates(phone_key):
+        otp_store[cand] = otp
 
     if _SMS_ENABLED:
-        delivered = _send_otp_via_provider(request.phone, otp)
+        delivered = _send_otp_via_provider(phone_key, otp)
         if not delivered:
             # Remove the OTP so a stale value can't be used after failed delivery
-            otp_store.pop(request.phone, None)
+            for cand in [phone_key, *_phone_candidates(phone_key)]:
+                otp_store.pop(cand, None)
             raise HTTPException(status_code=502, detail="Failed to dispatch OTP. Please try again.")
         # Log only the fact of dispatch – never the OTP value itself
-        logger.info("[auth] OTP dispatched via %s for phone hash=%s", _SMS_PROVIDER, hash(request.phone))
+        logger.info("[auth] OTP dispatched via %s for phone hash=%s", _SMS_PROVIDER, hash(phone_key))
         return {"message": "OTP sent successfully."}
     else:
         # Development / demo mode: OTP is visible only in server stdout (never in API body)
@@ -128,7 +149,7 @@ async def send_otp(request: LoginRequest):
             "[auth] SMS_PROVIDER not configured. Development/demo mode active for %s.",
             "REDACTED",
         )
-        print(f"[DEV] OTP for {request.phone}: {otp}")
+        print(f"[DEV] OTP for {phone_key}: {otp}")
         return {
             "message": "OTP request received. Please enter your verification code to continue."
         }
@@ -137,9 +158,11 @@ async def send_otp(request: LoginRequest):
 @router.post("/verify-otp")
 async def verify_otp(request: OTPVerifyRequest, db: Session = Depends(get_db)):
     """Verify the OTP and issue a JWT access token."""
-    stored_otp = otp_store.get(request.phone)
+    phone_key = (request.phone or "").strip()
+    candidates = _phone_candidates(phone_key) or [phone_key]
+    stored_otp = otp_store.get(phone_key) or next((otp_store[c] for c in candidates if c in otp_store), None)
 
-    # In demo/dev mode (or if SMS_PROVIDER is not configured), accept demo codes (1234, 0000)
+    # In demo/dev mode (or if SMS_PROVIDER is not configured), accept demo codes
     is_demo_allowed = not _SMS_ENABLED or os.getenv("ALLOW_DEMO_AUTH", "true").lower() == "true"
     is_demo = is_demo_allowed and request.otp in _ALLOWED_DEMO_CODES
 
@@ -149,18 +172,24 @@ async def verify_otp(request: OTPVerifyRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="No pending OTP for this number. Request a new one.")
     elif stored_otp != request.otp:
         # Remove to prevent brute-force re-use
-        otp_store.pop(request.phone, None)
+        for cand in [phone_key, *candidates]:
+            otp_store.pop(cand, None)
         raise HTTPException(status_code=400, detail="Invalid OTP.")
 
     # Clear OTP after successful verification (one-time use)
-    otp_store.pop(request.phone, None)
+    for cand in [phone_key, *candidates]:
+        otp_store.pop(cand, None)
     # Log success without exposing the OTP value
-    logger.info("[auth] OTP verified successfully for phone hash=%s", hash(request.phone))
+    logger.info("[auth] OTP verified successfully for phone hash=%s", hash(phone_key))
 
-    # Upsert user
-    user = db.query(User).filter(User.phone == request.phone).first()
+    # Upsert user cleanly across phone format variants (+91xxxxxxxxxx vs xxxxxxxxxx)
+    user = None
+    for cand in candidates:
+        user = db.query(User).filter(User.phone == cand).first()
+        if user:
+            break
     if not user:
-        user = User(phone=request.phone)
+        user = User(phone=phone_key)
         db.add(user)
         db.commit()
         db.refresh(user)
