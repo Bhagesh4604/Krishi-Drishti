@@ -17,6 +17,7 @@ import re as _re
 from ..database import get_db
 from ..models import ChatMessage, User, StressReport
 from ..dependencies import get_current_user, get_current_user_optional
+from ..services.gemini_client import build_genai_client, get_gemini_api_key
 from ..services.satellite import get_real_satellite_data
 from ..services.rag_indexer import get_rag_engine
 from ..services.weather_fetcher import get_bioclimatic_data
@@ -37,7 +38,7 @@ def _use_local_model() -> bool:
 
 def _get_api_key() -> str:
     """Return the Gemini API key from the environment. Never falls back to a hardcoded value."""
-    key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
+    key = get_gemini_api_key()
     if not key:
         logger.warning(
             "[ai] GEMINI_API_KEY is not set. AI features requiring Gemini will be unavailable. "
@@ -49,10 +50,7 @@ class GeminiWrapper:
     def __init__(self, model_names=None):
         self.model_names = model_names or ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-pro"]
         self.api_key = _get_api_key()
-        if genai and self.api_key:
-            self.client = genai.Client(api_key=self.api_key)
-        else:
-            self.client = None
+        self.client = build_genai_client(api_key=self.api_key, genai_mod=genai) if (genai and self.api_key) else None
         
     def generate_content(self, contents):
         if not self.client:
@@ -778,7 +776,6 @@ async def diagnose_crop(
         return analysis
     except asyncio.TimeoutError:
         logger.warning("[diagnose] Gemini API timed out after %ss", GEMINI_INFERENCE_TIMEOUT)
-        # If local model hasn't been tried yet, try it now
         if not _use_local_model():
             try:
                 result = await asyncio.wait_for(
@@ -787,7 +784,9 @@ async def diagnose_crop(
                 )
                 source = result.get("_source", "local")
                 if "error" not in source:
-                    return _clean(result)
+                    cleaned = _clean(result)
+                    cleaned["ai_fallback_reason"] = f"Gemini Vision timeout ({GEMINI_INFERENCE_TIMEOUT}s)"
+                    return cleaned
             except Exception:
                 pass
         return _safe_delayed_fallback("Gemini API timeout")
@@ -801,7 +800,9 @@ async def diagnose_crop(
                 )
                 source = result.get("_source", "local")
                 if "error" not in source:
-                    return _clean(result)
+                    cleaned = _clean(result)
+                    cleaned["ai_fallback_reason"] = f"Gemini Vision error ({type(exc).__name__})"
+                    return cleaned
             except Exception:
                 pass
         return _safe_delayed_fallback("AI service response")

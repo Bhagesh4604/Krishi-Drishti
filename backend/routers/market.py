@@ -12,13 +12,14 @@ except ModuleNotFoundError:
 from ..database import get_db
 from ..models import Listing, User
 from ..dependencies import get_current_user
+from ..services.gemini_client import build_genai_client
 
 router = APIRouter(prefix="/api/market", tags=["market"])
 
 class GeminiWrapper:
     def __init__(self, model_name="gemini-2.5-flash"):
         self.model_name = model_name
-        self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+        self.client = build_genai_client(genai_mod=genai)
         
     def generate_content(self, contents):
         return self.client.models.generate_content(
@@ -27,10 +28,8 @@ class GeminiWrapper:
         )
 
 def _get_gemini_model():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key or genai is None:
-        return None
-    return GeminiWrapper()
+    wrapper = GeminiWrapper()
+    return wrapper if wrapper.client is not None else None
 
 class ListingCreate(BaseModel):
     crop_name: str

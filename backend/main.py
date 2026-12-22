@@ -98,7 +98,12 @@ def read_root():
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    from .services.gemini_client import get_gemini_mode_info
+    return {
+        "status": "ok",
+        **get_gemini_mode_info(),
+        "local_disease_primary": os.getenv("USE_LOCAL_DISEASE_MODEL", "false").strip().lower() == "true",
+    }
 
 @app.get("/admin", include_in_schema=False)
 def serve_admin_dashboard():

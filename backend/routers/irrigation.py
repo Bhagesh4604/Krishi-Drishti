@@ -102,10 +102,8 @@ DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
 def _get_gemini_client():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key or google_genai is None:
-        return None
-    return google_genai.Client(api_key=api_key)
+    from ..services.gemini_client import build_genai_client
+    return build_genai_client(genai_mod=google_genai)
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────

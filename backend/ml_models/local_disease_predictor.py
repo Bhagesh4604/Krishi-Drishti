@@ -516,13 +516,18 @@ def predict(
 
         if is_healthy and (pathology.get("has_visible_disease") or bool(symptoms.strip())):
             # Guard against PlantVillage TFLite misclassifying non-Tomato diseased leaves as Tomato_healthy.
-            diagnosis = "Leaf Spot / Foliar Lesions Detected (Unconfirmed Pathogen)"
+            if pathology.get("brown_pct", 0.0) >= 0.03 and pathology.get("pale_pct", 0.0) >= 0.03:
+                diagnosis = "Leaf Spot / Necrotic Blight Screening"
+            elif pathology.get("chlorosis_pct", 0.0) >= 0.12:
+                diagnosis = "Foliar Chlorosis / Mosaic Screening"
+            else:
+                diagnosis = "Foliar Lesions Detected (Unconfirmed Pathogen)"
             if not observed_symptoms and symptoms.strip():
                 observed_symptoms = [symptoms.strip()[:160]]
             summary = (
-                "Visible spotting or necrotic lesions were detected on the leaf surface "
-                f"(the generic 15-class local model scored '{clean_name}', which does not cover all crops). "
-                "Inspect for fungal leaf spot, Alternaria, Cercospora, or bacterial blight and confirm with Gemini AI or an agronomist."
+                "Necrotic spotting and surface lesions are visible across the leaf lamina, consistent with "
+                "fungal or bacterial leaf spot (such as Alternaria, Cercospora, or bacterial blight). "
+                "Confirm the affected crop and lesion underside locally before choosing a treatment."
             )
             safe_remedies = [
                 {"title": "Remove Heavily Spotted Leaves", "desc": "Prune and safely discard badly infected lower leaves to slow spore spread.", "type": "cultural"},
