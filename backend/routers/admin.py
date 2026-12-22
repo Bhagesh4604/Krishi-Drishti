@@ -706,7 +706,7 @@ def credit_queue(
     if status_filter:
         q = q.filter(CarbonProject.status == status_filter)
     else:
-        q = q.filter(CarbonProject.status.notin_(["Withdrawn", "Audit_Failed", "Rejected"]))
+        q = q.filter(CarbonProject.status.notin_(["Withdrawn", "Rejected"]))
     projects = q.order_by(CarbonProject.id.desc()).all()
     result = []
     for p in projects:
@@ -1215,7 +1215,9 @@ def record_registry_issuance(
     project = db.query(CarbonProject).filter(CarbonProject.id == project_id).with_for_update().first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    if project.status != "Issuance_Review":        raise HTTPException(status_code=409, detail="Record the external issue request and registry review stages before logging a registry issuance.")
+    if project.status != "Issuance_Review":
+
+        raise HTTPException(status_code=409, detail="Record the external issue request and registry review stages before logging a registry issuance.")
     if not body.registry_issuance_confirmed:
         raise HTTPException(status_code=422, detail="Confirm that the final issuance is visible in the external registry before recording credits in this app.")
     verification = db.query(AdminCreditDecision).filter(
@@ -1470,8 +1472,10 @@ async def ai_verify_project_evidence(
         verified_by="admin_ai_audit",
     )
     target.verified = audit_payload["is_valid"]
-    if audit_payload["is_valid"] and project.status == "Evidence_Pending":
+    if audit_payload["is_valid"] and project.status in {"Evidence_Pending", "Audit_Failed"}:
         project.status = "Under_Review"
+    elif not audit_payload["is_valid"] and project.status not in {"Farmer_Allocated", "Issued", "Verified", "Withdrawn"}:
+        project.status = "Audit_Failed"
     db.add(AdminCreditDecision(
         project_id=project.id,
         action="ai_evidence_audit",
@@ -1588,7 +1592,25 @@ def record_carbon_sale(
         if str(prior.get("sale_reference", "")).casefold() == sale_reference.casefold():
             raise HTTPException(status_code=409, detail="Sale reference already exists; duplicate buyer sales are blocked.")
         if str(prior.get("settlement_reference", "")).casefold() == settlement_reference.casefold():
-            raise HTTPException(status_code=409, detail="Buyer settlement reference already exists; duplicate settlements are blocked.")    prior_payouts = db.query(AdminCreditDecision).filter(        AdminCreditDecision.project_id == project.id,        AdminCreditDecision.action == "farmer_payout",    ).all()    for prior_event in duplicate_events:        prior_sale = _parse_decision_payload(prior_event.admin_note)        paid_for_sale = sum(float(_parse_decision_payload(payout.admin_note).get("amount_paid_inr", 0.0) or 0.0) for payout in prior_payouts if _parse_decision_payload(payout.admin_note).get("sale_reference") == prior_sale.get("sale_reference"))        if float(prior_sale.get("farmer_share_due_inr", 0.0) or 0.0) > paid_for_sale + 0.009:            raise HTTPException(status_code=409, detail="Record the farmer's outstanding payment for the previous sale before recording another buyer sale.")
+            raise HTTPException(status_code=409, detail="Buyer settlement reference already exists; duplicate settlements are blocked.")
+
+    prior_payouts = db.query(AdminCreditDecision).filter(
+
+        AdminCreditDecision.project_id == project.id,
+
+        AdminCreditDecision.action == "farmer_payout",
+
+    ).all()
+
+    for prior_event in duplicate_events:
+
+        prior_sale = _parse_decision_payload(prior_event.admin_note)
+
+        paid_for_sale = sum(float(_parse_decision_payload(payout.admin_note).get("amount_paid_inr", 0.0) or 0.0) for payout in prior_payouts if _parse_decision_payload(payout.admin_note).get("sale_reference") == prior_sale.get("sale_reference"))
+
+        if float(prior_sale.get("farmer_share_due_inr", 0.0) or 0.0) > paid_for_sale + 0.009:
+
+            raise HTTPException(status_code=409, detail="Record the farmer's outstanding payment for the previous sale before recording another buyer sale.")
     try:
         credits_sold = round(float(body.credits_sold), 4)
         gross = round(float(body.gross_proceeds_inr), 2)
@@ -1606,7 +1628,25 @@ def record_carbon_sale(
         float(event.credits_issued or 0.0)
         for event in prior_sales
         if str(_parse_decision_payload(event.admin_note).get("registry_issuance_reference", "")).casefold() == reference.casefold()
-    )    prior_transfers = db.query(AdminCreditDecision).filter(        AdminCreditDecision.project_id == project.id,        AdminCreditDecision.action == "farmer_transfer",    ).all()    already_transferred = sum(        float(event.credits_issued or 0.0)        for event in prior_transfers        if str(_parse_decision_payload(event.admin_note).get("registry_issuance_reference", "")).casefold() == reference.casefold()    )
+    )
+
+    prior_transfers = db.query(AdminCreditDecision).filter(
+
+        AdminCreditDecision.project_id == project.id,
+
+        AdminCreditDecision.action == "farmer_transfer",
+
+    ).all()
+
+    already_transferred = sum(
+
+        float(event.credits_issued or 0.0)
+
+        for event in prior_transfers
+
+        if str(_parse_decision_payload(event.admin_note).get("registry_issuance_reference", "")).casefold() == reference.casefold()
+
+    )
     remaining = round(max(0.0, allocated - already_sold - already_transferred), 4)
     if credits_sold > remaining + 0.00001:
         raise HTTPException(status_code=422, detail=f"Sale exceeds the farmer's unsold allocation ({remaining:.4f} tCO₂e remaining).")
@@ -1901,8 +1941,14 @@ def record_farmer_registry_transfer(
         raise HTTPException(status_code=409, detail="The linked registry issue is not confirmed in the external registry.")
     transfer_events = db.query(AdminCreditDecision).filter(AdminCreditDecision.action == "farmer_transfer").all()
     for event in transfer_events:
-        prior_transfer = _parse_decision_payload(event.admin_note)        if str(prior_transfer.get("transfer_reference", "")).casefold() == transfer_reference.casefold():
-            raise HTTPException(status_code=409, detail="Registry transfer reference already exists; duplicate transfers are blocked.")        if str(prior_transfer.get("registry_issuance_reference", "")).casefold() == reference.casefold() and str(prior_transfer.get("serial_reference", "")).casefold() == serial_reference.casefold():            raise HTTPException(status_code=409, detail="These serial numbers are already recorded as transferred for this registry issue.")
+        prior_transfer = _parse_decision_payload(event.admin_note)
+
+        if str(prior_transfer.get("transfer_reference", "")).casefold() == transfer_reference.casefold():
+            raise HTTPException(status_code=409, detail="Registry transfer reference already exists; duplicate transfers are blocked.")
+
+        if str(prior_transfer.get("registry_issuance_reference", "")).casefold() == reference.casefold() and str(prior_transfer.get("serial_reference", "")).casefold() == serial_reference.casefold():
+
+            raise HTTPException(status_code=409, detail="These serial numbers are already recorded as transferred for this registry issue.")
     all_sales = db.query(AdminCreditDecision).filter(AdminCreditDecision.project_id == project.id, AdminCreditDecision.action == "buyer_sale").all()
     all_transfers = db.query(AdminCreditDecision).filter(AdminCreditDecision.project_id == project.id, AdminCreditDecision.action == "farmer_transfer").all()
     allocated = sum(float(event.credits_issued or 0.0) for event in matching_allocations)

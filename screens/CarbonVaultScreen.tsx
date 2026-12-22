@@ -1255,7 +1255,9 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
          let aiSummaryMsg = '';
          try {
             const verifyRes = await carbonService.verifyProject(selectedProjectId);
-            if (verifyRes?.message) {
+            if (verifyRes?.is_valid === false) {
+               aiSummaryMsg = `⚠️ Photo Flagged by AI (${verifyRes.confidence ?? 0}% • ${verifyRes.detected_practice || 'Non-Farm Photo'}): ${verifyRes.reason || 'Upload an outdoor farm photo.'}`;
+            } else if (verifyRes?.message) {
                aiSummaryMsg = verifyRes.message;
             }
          } catch {
@@ -2348,7 +2350,7 @@ const CarbonVaultScreen: React.FC<CarbonVaultScreenProps> = ({ navigateTo }) => 
 
 
 
-                               <button onClick={() => { setSelectedProjectId(project.id); setShowEvidenceModal(true); }} className="flex-1 py-3 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2" style={{ background: '#07352A' }}><Upload size={14} /> {Number(project.evidence_count || 0) > 0 ? 'Add / Re-upload Photo' : 'Upload & Verify Photo'}</button>
+                               <button onClick={() => { setSelectedProjectId(project.id); setShowEvidenceModal(true); }} className="flex-1 py-3 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2" style={{ background: (project.ai_verification?.is_valid === false || project.status === 'Audit_Failed') ? '#B91C1C' : '#07352A' }}><Upload size={14} /> {(project.ai_verification?.is_valid === false || project.status === 'Audit_Failed') ? 'Upload Valid Field Photo' : Number(project.evidence_count || 0) > 0 ? 'Add / Re-upload Photo' : 'Upload & Verify Photo'}</button>
 
 
 

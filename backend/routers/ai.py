@@ -35,7 +35,7 @@ def _use_local_model() -> bool:
 
 def _get_api_key() -> str:
     """Return the Gemini API key from the environment. Never falls back to a hardcoded value."""
-    key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
     if not key:
         logger.warning(
             "[ai] GEMINI_API_KEY is not set. AI features requiring Gemini will be unavailable. "
@@ -45,9 +45,9 @@ def _get_api_key() -> str:
 
 class GeminiWrapper:
     def __init__(self, model_names=None):
-        self.model_names = model_names or ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+        self.model_names = model_names or ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-pro"]
         self.api_key = _get_api_key()
-        if genai:
+        if genai and self.api_key:
             self.client = genai.Client(api_key=self.api_key)
         else:
             self.client = None

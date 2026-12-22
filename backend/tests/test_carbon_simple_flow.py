@@ -134,6 +134,8 @@ def test_simple_carbon_flow_enroll_upload_quick_issue_and_wallet(isolated_client
     assert ai_admin_body["evidence_id"] == up_res.json()["evidence_id"]
     assert "confidence" in ai_admin_body
     assert ai_admin_body["detected_practice"]
+    assert ai_admin_body["is_valid"] is False
+    assert ai_admin_body["status"] == "Audit_Failed"
 
     # Query-param token without Bearer header must still be rejected
     bad_admin = client.post(
@@ -451,3 +453,46 @@ def test_payout_account_persistence_and_legacy_records_visibility(isolated_clien
     assert legacy_row["status"] == "Issued"
     assert legacy_row["farmer_payout_paid_inr"] == 4800.0
     assert legacy_row["available_credits"] == 1.0
+
+
+def test_ai_verifier_rejects_room_photo_and_passes_farm_photo(monkeypatch):
+    """Heuristic AI evidence scanner must reject indoor room photos and accept outdoor vegetated farm photos."""
+    import asyncio
+    import numpy as np
+    from backend.services.carbon_verifier import verify_evidence_image
+
+    # Force offline fallback check deterministically
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    loop = asyncio.new_event_loop()
+    try:
+        # 1. Synthetic indoor room photo (beige painted walls + neutral dark furniture + blue shirt, std ~ 55, greenness ~ +0.01)
+        room = np.zeros((240, 320, 3), dtype=np.uint8)
+        room[:, :] = [196, 189, 174]        # Warm cream/beige interior wall
+        room[:, 220:] = [45, 52, 68]        # Dark closet / doorframe
+        room[40:140, 120:190] = [70, 95, 130]  # Hanging blue/grey garment
+        room_buf = io.BytesIO()
+        Image.fromarray(room, mode="RGB").save(room_buf, format="JPEG", quality=90)
+
+        room_res = loop.run_until_complete(verify_evidence_image(room_buf.getvalue(), "agroforestry", "Field trees"))
+        assert room_res["is_valid"] is False, room_res
+        assert room_res["recommendation"] == "Reject"
+        assert room_res["confidence"] < 40
+
+        # 2. Synthetic outdoor agroforestry / farm photo (green crop & tree canopy + textured brown earth + blue sky)
+        farm = np.zeros((240, 320, 3), dtype=np.uint8)
+        farm[:50, :] = [135, 185, 225]      # Sky
+        farm[50:165, :] = [48, 122, 42]     # Green crop / tree canopy
+        farm[165:, :] = [118, 86, 52]       # Textured agricultural soil
+        rng = np.random.default_rng(7)
+        noise = rng.integers(-18, 19, size=farm.shape, dtype=np.int16)
+        farm_noisy = np.clip(farm.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        farm_buf = io.BytesIO()
+        Image.fromarray(farm_noisy, mode="RGB").save(farm_buf, format="JPEG", quality=90)
+
+        farm_res = loop.run_until_complete(verify_evidence_image(farm_buf.getvalue(), "agroforestry", "Teak trees on plot"))
+        assert farm_res["is_valid"] is True, farm_res
+        assert farm_res["recommendation"] == "Pass"
+        assert farm_res["confidence"] >= 70
+    finally:
+        loop.close()

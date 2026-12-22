@@ -935,7 +935,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'with_evidence' | 'pending' | 'issued' | 'settled'>('all');
-  const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [actionBanner, setActionBanner] = useState<{ text: string; tone: 'pass' | 'warn' } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [lightboxItem, setLightboxItem] = useState<{ url: string; caption?: string; gps?: string; date?: string; verified?: boolean } | null>(null);
 
@@ -968,7 +968,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
         },
         { headers: getAdminHeaders(), timeout: 65000 }
       );
-      setActionBanner(`Paid ₹${Number(res.data.farmer_payout_inr).toFixed(0)} via ${res.data.payment_method} to ${p.farmer_name} (${res.data.payment_reference})`);
+      setActionBanner({ text: `Paid ₹${Number(res.data.farmer_payout_inr).toFixed(0)} via ${res.data.payment_method} to ${p.farmer_name} (${res.data.payment_reference})`, tone: 'pass' });
       refetch();
     } catch (e: any) {
       setActionError(describeAdminApiError(e).message);
@@ -986,7 +986,10 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
         ? `${API_BASE}/admin/carbon/${p.project_id}/ai-verify?evidence_id=${evidenceId}`
         : `${API_BASE}/admin/carbon/${p.project_id}/ai-verify`;
       const res = await axios.post(url, {}, { headers: getAdminHeaders(), timeout: 65000 });
-      setActionBanner(res.data.message || 'AI evidence verification completed.');
+      setActionBanner({
+        text: res.data.message || 'AI evidence verification completed.',
+        tone: res.data.is_valid === false ? 'warn' : 'pass',
+      });
       refetch();
     } catch (e: any) {
       setActionError(describeAdminApiError(e).message);
@@ -996,6 +999,12 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
   };
 
   const approve = async (p: CarbonProject) => {
+    if (p.ai_verification && p.ai_verification.is_valid === false) {
+      const ok = window.confirm(
+        `AI flagged ${p.farmer_name}'s evidence photo (${p.ai_verification.detected_practice || 'Invalid scene'}): "${p.ai_verification.reason}".\n\nIssue carbon credits anyway?`
+      );
+      if (!ok) return;
+    }
     const suggested = p.plot_area && p.plot_area > 0 ? Math.max(1, Math.round(p.plot_area * 2.5 * 10) / 10) : 5;
     const rawVal = creditInputs[p.project_id] ?? String(suggested);
     const credits = Number(rawVal);
@@ -1012,7 +1021,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
         { credits_to_issue: credits, admin_note: 'Approved and issued from Admin Dashboard' },
         { headers: getAdminHeaders(), timeout: 65000 }
       );
-      setActionBanner(`Issued ${res.data.available_credits} tCO₂e to ${p.farmer_name} (Token ${res.data.token_id})`);
+      setActionBanner({ text: `Issued ${res.data.available_credits} tCO₂e to ${p.farmer_name} (Token ${res.data.token_id})`, tone: 'pass' });
       refetch();
     } catch (e: any) {
       setActionError(describeAdminApiError(e).message);
@@ -1033,7 +1042,7 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
         { rejection_reason: reason.trim(), admin_note: 'Rejected from Admin Dashboard' },
         { headers: getAdminHeaders(), timeout: 65000 }
       );
-      setActionBanner(`Marked project #${p.project_id} for correction.`);
+      setActionBanner({ text: `Marked project #${p.project_id} for correction.`, tone: 'warn' });
       refetch();
     } catch (e: any) {
       setActionError(describeAdminApiError(e).message);
@@ -1080,8 +1089,19 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
             </button>
           ))}
           {actionBanner && (
-            <span style={{ marginLeft: 'auto', fontSize: 12, fontWeight: 700, color: '#00ff87', background: 'rgba(0,255,135,0.1)', border: '1px solid rgba(0,255,135,0.3)', padding: '6px 12px', borderRadius: 10 }}>
-              {actionBanner}
+            <span
+              style={{
+                marginLeft: 'auto',
+                fontSize: 12,
+                fontWeight: 700,
+                color: actionBanner.tone === 'warn' ? '#fca5a5' : '#00ff87',
+                background: actionBanner.tone === 'warn' ? 'rgba(239,68,68,0.14)' : 'rgba(0,255,135,0.1)',
+                border: actionBanner.tone === 'warn' ? '1px solid rgba(239,68,68,0.4)' : '1px solid rgba(0,255,135,0.3)',
+                padding: '6px 12px',
+                borderRadius: 10,
+              }}
+            >
+              {actionBanner.text}
             </span>
           )}
         </div>
@@ -1113,12 +1133,16 @@ const CarbonView = ({ onReauth }: { onReauth: () => void }) => {
                     fontSize: 11,
                     padding: '4px 12px',
                     borderRadius: 20,
-                    background: isIssued ? 'rgba(0,255,135,0.12)' : 'rgba(255,217,61,0.1)',
-                    color: isIssued ? '#00ff87' : '#ffd93d',
-                    border: isIssued ? '1px solid rgba(0,255,135,0.35)' : '1px solid rgba(255,217,61,0.3)',
+                    background: isIssued ? 'rgba(0,255,135,0.12)' : (p.status === 'Audit_Failed' || p.ai_verification?.is_valid === false) ? 'rgba(239,68,68,0.14)' : 'rgba(255,217,61,0.1)',
+                    color: isIssued ? '#00ff87' : (p.status === 'Audit_Failed' || p.ai_verification?.is_valid === false) ? '#fca5a5' : '#ffd93d',
+                    border: isIssued ? '1px solid rgba(0,255,135,0.35)' : (p.status === 'Audit_Failed' || p.ai_verification?.is_valid === false) ? '1px solid rgba(239,68,68,0.4)' : '1px solid rgba(255,217,61,0.3)',
                     fontWeight: 800,
                   }}>
-                    {isIssued ? (remainingCredits > 0 ? 'Issued to Wallet' : (paidInr > 0 ? 'Settled & Paid' : 'Issued')) : p.status.replace(/_/g, ' ')}
+                    {isIssued
+                      ? (remainingCredits > 0 ? 'Issued to Wallet' : (paidInr > 0 ? 'Settled & Paid' : 'Issued'))
+                      : (p.ai_verification?.is_valid === false || p.status === 'Audit_Failed')
+                        ? 'AI Flagged • Needs Valid Photo'
+                        : p.status.replace(/_/g, ' ')}
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: 20, fontSize: 13, color: '#aaa', fontWeight: 600, flexWrap: 'wrap' }}>

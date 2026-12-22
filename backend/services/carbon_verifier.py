@@ -4,16 +4,18 @@ Rigorous AI-driven verification of agricultural carbon practice evidence
 using Gemini Vision and agronomic heuristics.
 """
 
+import asyncio
 import base64
 import io
 import json
 import logging
 import os
+import re
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any
-from PIL import Image
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -21,12 +23,18 @@ logger = logging.getLogger(__name__)
 def _extract_json(text: str) -> Optional[dict]:
     """Safely extracts a JSON object from LLM response text."""
     try:
-        text = text.strip()
-        if "```json" in text:
-            text = text.split("```json")[1].split("```")[0].strip()
-        elif "```" in text:
-            text = text.split("```")[1].split("```")[0].strip()
-        return json.loads(text)
+        cleaned = text.strip()
+        if "```json" in cleaned:
+            cleaned = cleaned.split("```json")[1].split("```")[0].strip()
+        elif "```" in cleaned:
+            cleaned = cleaned.split("```")[1].split("```")[0].strip()
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            match = re.search(r"\{[\s\S]*\}", cleaned)
+            if match:
+                return json.loads(match.group(0))
+            raise
     except Exception as e:
         logger.warning("[carbon_verifier] JSON extraction failed: %s", e)
         return None
@@ -85,10 +93,21 @@ async def verify_evidence_image(
         }
 
     # Step 2: Gemini Vision AI Verification
+    gemini_status_note = "Gemini Vision unavailable"
     try:
         from ..routers.ai import _get_gemini_model
         gemini = _get_gemini_model()
-        if gemini and gemini.client and getattr(gemini, "api_key", ""):
+        api_key = getattr(gemini, "api_key", "") if gemini else ""
+        if not gemini or not gemini.client or not api_key:
+            gemini_status_note = "GEMINI_API_KEY not configured on server"
+        else:
+            rgb_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+            rgb_copy = rgb_img.copy()
+            rgb_copy.thumbnail((1024, 1024))
+            jpeg_buf = io.BytesIO()
+            rgb_copy.save(jpeg_buf, format="JPEG", quality=85)
+            jpeg_bytes = jpeg_buf.getvalue()
+
             prompt = f"""
 You are an accredited MRV (Monitoring, Reporting, and Verification) Agricultural Carbon Auditor.
 Evaluate whether this photo provides authentic, credible evidence of the claimed regenerative farming practice: '{methodology}'.
@@ -96,16 +115,16 @@ Farmer's submitted description: '{description}'.
 
 Strict Auditing Criteria:
 1. Authenticity: The image MUST be an authentic outdoor farm/field photo.
-   - REJECT: Indoor photos, selfies, computer screens, vehicles, animals without farming context, screenshots, non-agricultural random objects, blank or solid-color images.
+   - REJECT: Indoor photos, rooms, walls, furniture, clothes, selfies, computer screens, vehicles, random indoor/household objects, blank or solid-color images.
 2. Practice Alignment for '{methodology}':
    - 'Cover-Crop': Must show living green ground cover, clover/legume/grass cover between rows, or organic green mulch protecting the soil surface.
    - 'No-Till' / 'Zero-Tillage': Must show untilled soil with standing stubble or previous crop residue covering the ground.
    - 'Biochar': Must show dark biochar amendment integrated into topsoil.
    - 'Agroforestry': Must show trees planted within agricultural fields or along farm borders.
-   - Other practice: Must show legitimate agricultural soil/crop management.
+   - Other practice: Must show legitimate agricultural soil/crop management outdoors.
 3. Decision:
-   - If the image does not show an agricultural field or does not match '{methodology}', set "is_valid": false, "confidence" < 40, and provide clear explanation.
-   - If the image clearly shows the practice on farmland, set "is_valid": true, "confidence" >= 75.
+   - If the image shows an indoor room, person, screen, or does not clearly show farmland matching '{methodology}', set "is_valid": false, "confidence" < 40, and explain clearly what is actually in the photo.
+   - If the image clearly shows the practice on outdoor farmland, set "is_valid": true, "confidence" >= 75.
 
 Format your response EXACTLY as a JSON object:
 {{
@@ -116,9 +135,24 @@ Format your response EXACTLY as a JSON object:
     "recommendation": "Pass" or "Reject"
 }}
 """
-            response = gemini.generate_content([pil_img, prompt])
-            if response and response.text:
-                parsed = _extract_json(response.text)
+            contents_payload: Any = [rgb_copy, prompt]
+            try:
+                from google.genai import types
+                contents_payload = [
+                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ]
+            except Exception:
+                pass
+
+            loop = asyncio.get_running_loop()
+            response = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: gemini.generate_content(contents_payload)),
+                timeout=15.0,
+            )
+            resp_text = getattr(response, "text", None) if response else None
+            if resp_text:
+                parsed = _extract_json(resp_text)
                 if parsed and isinstance(parsed.get("is_valid"), bool):
                     logger.info(
                         "[carbon_verifier] AI Audit result: valid=%s, conf=%s, practice=%s",
@@ -133,47 +167,100 @@ Format your response EXACTLY as a JSON object:
                         "verification_mode": "Gemini Vision AI",
                     }
     except Exception as ai_err:
+        gemini_status_note = f"Gemini error: {type(ai_err).__name__}"
         logger.warning("[carbon_verifier] Gemini Vision check failed or skipped: %s", ai_err)
 
-    # Step 3: Heuristic Fallback (when AI service is unreachable)
-    # Check color variance across RGB channels to filter blank/monochrome images
+    # Step 3: Strict Agronomic Heuristic Fallback (when Gemini Vision is unavailable)
+    # Filters out blank images, indoor rooms/walls, screens, and non-vegetated non-farm photos.
     try:
         import numpy as np
-        img_arr = np.array(pil_img.convert("RGB"))
+
+        sample_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+        sample_img.thumbnail((320, 320))
+        img_arr = np.array(sample_img, dtype=float)
         std_dev = float(np.std(img_arr))
         if std_dev < 15.0:
-            # Solid color, blank image, or near-zero entropy
             return {
                 "is_valid": False,
                 "confidence": 10,
                 "detected_practice": "Blank / Uniform Color Image",
                 "reason": "The uploaded photo lacks visual texture and features expected of a farm field.",
                 "recommendation": "Reject",
-                "verification_mode": "Agronomic Heuristic Scan",
+                "verification_mode": f"Agronomic Heuristic Scan ({gemini_status_note})",
             }
-        
-        # Green / vegetation ratio heuristic for agricultural plausibility
-        r = img_arr[:, :, 0].astype(float)
-        g = img_arr[:, :, 1].astype(float)
-        greenness = float(np.mean((g - r) / (g + r + 1e-5)))
-        conf = 82 if greenness > 0.02 else 74
 
+        r = img_arr[:, :, 0]
+        g = img_arr[:, :, 1]
+        b = img_arr[:, :, 2]
+        max_c = np.maximum(np.maximum(r, g), b)
+        min_c = np.minimum(np.minimum(r, g), b)
+        chroma = max_c - min_c
+        exg = 2.0 * g - r - b
+
+        greenness = float(np.mean((g - r) / (g + r + 1e-5)))
+        green_foliage_pct = float(
+            np.mean((g > r + 4.0) & (g > b + 4.0) & (exg > 14.0) & (chroma > 14.0))
+        )
+        earthy_soil_pct = float(
+            np.mean((r > g + 6.0) & (g > b + 6.0) & (chroma >= 24.0) & (max_c < 205.0))
+        )
+        neutral_pct = float(np.mean(chroma < 24.0))
+
+        meth_lower = (methodology or "").lower()
+        is_soil_method = any(
+            kw in meth_lower for kw in ("no-till", "zero", "biochar", "soil", "mulch", "compost", "residue")
+        )
+
+        if is_soil_method:
+            passes = green_foliage_pct >= 0.05 or (earthy_soil_pct >= 0.18 and neutral_pct < 0.52)
+        else:
+            passes = green_foliage_pct >= 0.07 or (
+                green_foliage_pct >= 0.04 and greenness >= 0.025 and neutral_pct < 0.55
+            )
+
+        if not passes:
+            detected_label = (
+                "Indoor / Non-Agricultural Scene"
+                if neutral_pct >= 0.45
+                else "Insufficient Vegetation / Non-Farm Photo"
+            )
+            conf = max(12, min(36, int(12 + green_foliage_pct * 260)))
+            return {
+                "is_valid": False,
+                "confidence": conf,
+                "detected_practice": detected_label,
+                "reason": (
+                    f"Photo rejected: insufficient outdoor crops, trees, or soil evidence for {methodology} "
+                    f"(foliage={green_foliage_pct * 100:.1f}%, greenness={greenness:+.2f}, "
+                    f"neutral_surfaces={neutral_pct * 100:.0f}%). Upload an outdoor field photo."
+                ),
+                "recommendation": "Reject",
+                "verification_mode": f"Agronomic Heuristic Scan ({gemini_status_note})",
+            }
+
+        conf = min(
+            92,
+            max(74, int(72 + green_foliage_pct * 45 + (earthy_soil_pct * 18 if is_soil_method else 0))),
+        )
         return {
             "is_valid": True,
             "confidence": conf,
             "detected_practice": f"{methodology} (Agronomic Texture & Vegetation Scan)",
-            "reason": f"Field texture (std={std_dev:.1f}) and vegetation index ({greenness:+.2f}) match outdoor agricultural evidence for {methodology}.",
+            "reason": (
+                f"Outdoor agricultural foliage ({green_foliage_pct * 100:.1f}% canopy, "
+                f"greenness={greenness:+.2f}, texture std={std_dev:.1f}) matches {methodology}."
+            ),
             "recommendation": "Pass",
-            "verification_mode": "Agronomic Heuristic Scan",
+            "verification_mode": f"Agronomic Heuristic Scan ({gemini_status_note})",
         }
     except Exception as fallback_err:
         logger.error("[carbon_verifier] Fallback check failed: %s", fallback_err)
         return {
-            "is_valid": True,
-            "confidence": 60,
-            "detected_practice": methodology,
-            "reason": "Image passed initial verification. Marked for admin visual verification.",
-            "recommendation": "Pass",
+            "is_valid": False,
+            "confidence": 20,
+            "detected_practice": "Unverified Photo",
+            "reason": "Automated image screening could not confirm outdoor farm features; manual visual verification required.",
+            "recommendation": "Reject",
             "verification_mode": "Agronomic Heuristic Scan",
         }
 
