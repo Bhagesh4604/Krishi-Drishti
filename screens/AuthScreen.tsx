@@ -19,6 +19,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
   const [step, setStep] = useState<'phone' | 'otp'>('phone');
   const [loading, setLoading] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [demoFallbackMode, setDemoFallbackMode] = useState(false);
   const [showLangPicker, setShowLangPicker] = useState(false);
   const otpRefs = useRef<(HTMLInputElement | null)[]>([null, null, null, null]);
   const t = translations[currentLang];
@@ -39,6 +40,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
     try {
       setLoading(true);
       setAuthError('');
+      setDemoFallbackMode(false);
       await authService.sendOtp(phone);
       setOtp(['', '', '', '']);
       setStep('otp');
@@ -46,6 +48,15 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
     } catch (err: any) {
       setAuthError(getAuthError(err, 'Could not request a code. Please try again.'));
     } finally { setLoading(false); }
+  };
+
+  const handleUseDemoOtp = () => {
+    if (phone.length < 10) return;
+    setAuthError('');
+    setDemoFallbackMode(true);
+    setOtp(['', '', '', '']);
+    setStep('otp');
+    setTimeout(() => otpRefs.current[0]?.focus(), 100);
   };
 
   const handleOtpChange = (val: string, idx: number) => {
@@ -62,13 +73,13 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
     if (!val && idx > 0) otpRefs.current[idx - 1]?.focus();
   };
 
-  const handleVerifyOtp = async () => {
-    const code = otp.join('');
+  const handleVerifyOtp = async (overrideCode?: string, forceDemo?: boolean) => {
+    const code = overrideCode ?? otp.join('');
     if (code.length < 4) return;
     try {
       setLoading(true);
       setAuthError('');
-      await authService.verifyOtp(phone, code);
+      await authService.verifyOtp(phone, code, forceDemo ?? demoFallbackMode);
       onLogin();
     } catch (err: any) {
       setAuthError(getAuthError(err, 'Could not verify the code. Please try again.'));
@@ -176,7 +187,20 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
             border: '1px solid rgba(255,255,255,0.1)',
             boxShadow: '0 20px 60px rgba(0,0,0,0.4)',
           }}>
-          {authError && <p role="alert" className="mb-4 rounded-xl border border-red-400/30 bg-red-400/10 px-3 py-2 text-xs text-red-200">{authError}</p>}
+          {authError && (
+            <div role="alert" className="mb-4 rounded-xl border border-red-400/30 bg-red-400/10 px-3 py-2.5 text-xs text-red-200 space-y-2">
+              <p>{authError}</p>
+              {step === 'phone' && phone.length === 10 && (
+                <button
+                  type="button"
+                  onClick={handleUseDemoOtp}
+                  className="w-full py-2 px-3 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/40 text-amber-200 font-bold text-[11px] transition-colors"
+                >
+                  Continue with Demo OTP
+                </button>
+              )}
+            </div>
+          )}
           <AnimatePresence mode="wait">
             {step === 'phone' ? (
               <motion.div key="phone" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}>
@@ -243,7 +267,13 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
                 <div className="mb-5 flex justify-between items-end">
                   <div>
                     <h2 className="text-sm font-black text-white mb-1">Verify OTP</h2>
-                    <p className="text-[10px] text-white/40">Sent to <span className="text-emerald-400 font-bold">+91 {phone}</span></p>
+                    <p className="text-[10px] text-white/40">
+                      {demoFallbackMode ? (
+                        <>SMS unavailable — enter Demo OTP <span className="text-amber-300 font-bold">1234</span></>
+                      ) : (
+                        <>Sent to <span className="text-emerald-400 font-bold">+91 {phone}</span></>
+                      )}
+                    </p>
                   </div>
                   <button
                     type="button"
@@ -254,6 +284,17 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
                     Resend OTP
                   </button>
                 </div>
+
+                {demoFallbackMode && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleVerifyOtp('1234', true)}
+                    className="w-full mb-4 py-2 rounded-xl text-[11px] font-bold text-amber-200 bg-amber-500/15 border border-amber-400/30 hover:bg-amber-500/25 active:scale-95 transition-all disabled:opacity-50"
+                  >
+                    Use Demo Code (1234) & Login
+                  </button>
+                )}
 
                 {/* 4 OTP boxes */}
                 <div className="flex justify-between gap-3 mb-5">
@@ -276,7 +317,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, onSkip, currentLang, o
                 </div>
 
                 <motion.button whileTap={{ scale: 0.97 }}
-                  onClick={handleVerifyOtp}
+                  onClick={() => handleVerifyOtp()}
                   disabled={otp.join('').length < 4 || loading}
                   className="w-full py-3.5 rounded-2xl flex items-center justify-center gap-2 font-black text-sm"
                   style={{

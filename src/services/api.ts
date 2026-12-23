@@ -350,9 +350,9 @@ export const authService = {
     );
     return response.data;
   },
-  verifyOtp: async (phone: string, otp: string) => {
+  verifyOtp: async (phone: string, otp: string, demoFallback = false) => {
     const response = await resilientDispatcher.execute(
-      () => api.post('/auth/verify-otp', { phone, otp }),
+      () => api.post('/auth/verify-otp', { phone, otp, ...(demoFallback ? { demo_fallback: true } : {}) }),
       { priority: PriorityLevel.HIGH, maxRetries: 3, initialDelayMs: 1500 }
     );
     if (response.data.access_token) {

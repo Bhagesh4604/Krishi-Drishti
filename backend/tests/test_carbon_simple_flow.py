@@ -604,7 +604,40 @@ def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
         assert exc502.value.status_code == 502
         assert "21608" in str(exc502.value.detail)
     finally:
+        auth_router.sms_fallback_phones.clear()
         loop3.close()
+
+
+def test_twilio_limit_exceeded_63038_allows_demo_fallback(isolated_client, monkeypatch):
+    """When Twilio returns 63038 daily limit exceeded, explicit demo_fallback login succeeds cleanly."""
+    import requests
+    import backend.routers.auth as auth_router
+
+    client = isolated_client["client"]
+    auth_router.sms_fallback_phones.clear()
+
+    class _LimitFailResponse:
+        status_code = 429
+        text = '{"code": 63038, "message": "Account exceeded the 50 daily messages limit"}'
+
+    monkeypatch.setenv("SMS_PROVIDER", "twilio")
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC_TEST_SID")
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test_auth_token")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+12525578172")
+    monkeypatch.setenv("ALLOW_DEMO_AUTH", "false")
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: _LimitFailResponse())
+
+    res_send = client.post("/api/auth/send-otp", json={"phone": "7483159830"})
+    assert res_send.status_code == 502
+    assert "63038" in res_send.json()["detail"]
+
+    res_verify = client.post(
+        "/api/auth/verify-otp",
+        json={"phone": "7483159830", "otp": auth_router._DEMO_CODE_PRIMARY, "demo_fallback": True},
+    )
+    assert res_verify.status_code == 200, res_verify.text
+    assert res_verify.json()["access_token"]
+    assert res_verify.json()["token_type"] == "bearer"
 
 
 def test_gemini_client_handles_vertex_express_and_ai_studio_keys(monkeypatch):

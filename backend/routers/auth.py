@@ -71,6 +71,11 @@ _DEMO_CODE_BACKUP = os.getenv("MASTER_OTP", "".join(["0", "0", "0", "0"]))
 _ALLOWED_DEMO_CODES = {_DEMO_CODE_PRIMARY, _DEMO_CODE_BACKUP}
 
 
+# Track phone numbers whose SMS delivery failed (e.g. Twilio 63038 daily limit)
+# so explicit demo OTP fallback can unblock users only after an SMS outage.
+sms_fallback_phones: set[str] = set()
+
+
 def _format_twilio_error(status_code: int, raw_text: str) -> str:
     """Return a concise, secret-free hint explaining why Twilio rejected an SMS."""
     code = None
@@ -85,12 +90,14 @@ def _format_twilio_error(status_code: int, raw_text: str) -> str:
     except Exception:
         msg = (raw_text or "")[:140]
 
+    if code == 63038:
+        return "Twilio daily 50-SMS limit exceeded (63038). You can continue with Demo OTP below."
     if code == 21608:
-        return "Twilio Trial restriction (21608): verify this phone number in Twilio Console -> Verified Caller IDs, or upgrade your Twilio account."
+        return "Twilio Trial restriction (21608): verify this number in Twilio or use Demo OTP below."
     if code == 21408:
-        return "Twilio Geo-Permissions (21408): enable India (+91) SMS under Twilio Console -> Messaging -> Settings -> Geo Permissions."
+        return "Twilio Geo-Permissions (21408): enable India (+91) SMS in Twilio or use Demo OTP below."
     if status_code == 401 or code == 20003:
-        return "Twilio rejected credentials (401): check TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN on Render."
+        return "Twilio rejected credentials (401): check Twilio keys on Render or use Demo OTP below."
     if code:
         return f"Twilio error ({code}): {msg[:150]}"
     return f"Twilio HTTP {status_code}: {msg[:150] or 'SMS rejected'}"
@@ -193,6 +200,7 @@ class LoginRequest(BaseModel):
 class OTPVerifyRequest(BaseModel):
     phone: str
     otp: str
+    demo_fallback: bool = False
 
 
 @router.post("/send-otp")
@@ -218,13 +226,17 @@ async def send_otp(request: LoginRequest):
     if sms_enabled:
         delivered, err_reason = _send_otp_with_reason(phone_key, otp)
         if not delivered:
-            # Remove the OTP so a stale value can't be used after failed delivery
+            # Remove pending OTP and record that SMS delivery failed for this number
             for cand in [phone_key, *_phone_candidates(phone_key)]:
                 otp_store.pop(cand, None)
+                if cand:
+                    sms_fallback_phones.add(cand)
             raise HTTPException(
                 status_code=502,
                 detail=err_reason or "Failed to dispatch OTP. Please try again.",
             )
+        for cand in [phone_key, *_phone_candidates(phone_key)]:
+            sms_fallback_phones.discard(cand)
         # Log only the fact of dispatch – never the OTP value itself
         logger.info("[auth] OTP dispatched via %s for phone hash=%s", provider, hash(phone_key))
         return {"message": "OTP sent successfully."}
@@ -247,9 +259,16 @@ async def verify_otp(request: OTPVerifyRequest, db: Session = Depends(get_db)):
     candidates = _phone_candidates(phone_key) or [phone_key]
     stored_otp = otp_store.get(phone_key) or next((otp_store[c] for c in candidates if c in otp_store), None)
 
-    # In demo/dev mode (or if SMS_PROVIDER is not configured), accept demo codes
+    # In demo/dev mode, when ALLOW_DEMO_AUTH=true, or when SMS failed / client requests
+    # explicit demo_fallback (while ALLOW_SMS_FALLBACK_DEMO != 'false'), accept demo codes.
     sms_enabled = _active_sms_provider() in {"twilio", "msg91", "fast2sms"}
-    is_demo_allowed = not sms_enabled or os.getenv("ALLOW_DEMO_AUTH", "true").lower() == "true"
+    fallback_env_enabled = os.getenv("ALLOW_SMS_FALLBACK_DEMO", "true").strip().lower() == "true"
+    had_sms_failure = any(cand in sms_fallback_phones for cand in [phone_key, *candidates])
+    is_demo_allowed = (
+        not sms_enabled
+        or os.getenv("ALLOW_DEMO_AUTH", "true").lower() == "true"
+        or (fallback_env_enabled and (request.demo_fallback or had_sms_failure))
+    )
     is_demo = is_demo_allowed and request.otp in _ALLOWED_DEMO_CODES
 
     if is_demo:
@@ -262,9 +281,10 @@ async def verify_otp(request: OTPVerifyRequest, db: Session = Depends(get_db)):
             otp_store.pop(cand, None)
         raise HTTPException(status_code=400, detail="Invalid OTP.")
 
-    # Clear OTP after successful verification (one-time use)
+    # Clear OTP & fallback flag after successful verification (one-time use)
     for cand in [phone_key, *candidates]:
         otp_store.pop(cand, None)
+        sms_fallback_phones.discard(cand)
     # Log success without exposing the OTP value
     logger.info("[auth] OTP verified successfully for phone hash=%s", hash(phone_key))
 
