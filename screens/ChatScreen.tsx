@@ -175,25 +175,25 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
 
   // Dynamic theme based on state
   const theme = isDistressed ? {
-    bg: 'from-blue-50 via-indigo-50/50 to-blue-50',
+    bg: 'from-blue-50 via-indigo-50 to-blue-50',
     primary: 'from-blue-500 to-indigo-600',
     primaryDark: 'from-blue-600 to-indigo-700',
     accent: 'blue',
     color: '#2563eb',
   } : isThinkingMode ? {
-    bg: 'from-indigo-50/50 via-purple-50/30 to-indigo-50/50',
+    bg: 'from-indigo-50 via-purple-50 to-indigo-50',
     primary: 'from-indigo-500 to-purple-600',
     primaryDark: 'from-indigo-600 to-purple-700',
     accent: 'indigo',
     color: '#4f46e5',
   } : mode === 'schemes' ? {
-    bg: 'from-blue-50/50 via-cyan-50/30 to-blue-50/50',
+    bg: 'from-blue-50 via-cyan-50 to-blue-50',
     primary: 'from-blue-500 to-cyan-600',
     primaryDark: 'from-blue-600 to-cyan-700',
     accent: 'blue',
     color: '#2563eb',
   } : {
-    bg: 'from-emerald-50/50 via-green-50/30 to-emerald-50/50',
+    bg: 'from-emerald-50 via-green-50 to-teal-50',
     primary: 'from-emerald-500 to-green-600',
     primaryDark: 'from-emerald-600 to-green-700',
     accent: 'emerald',
@@ -201,7 +201,7 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
   };
 
   return (
-    <div className={`flex flex-col h-full transition-all duration-1000 bg-gradient-to-br ${theme.bg} relative overflow-hidden`}>
+    <div className={`flex flex-col flex-1 min-h-0 h-full w-full transition-all duration-1000 bg-white bg-gradient-to-br ${theme.bg} relative overflow-hidden`}>
 
       {/* ========== AMBIENT BACKGROUND ========== */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
@@ -231,8 +231,9 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
         initial={{ y: -50, opacity: 0 }}
         animate={{ y: 0, opacity: 1 }}
         transition={{ type: 'spring', damping: 20 }}
-        className={`relative z-20 px-4 pt-10 pb-4 bg-white/80 backdrop-blur-xl border-b shadow-sm ${isDistressed ? 'border-blue-100' : 'border-gray-100'
+        className={`relative z-20 px-4 pb-4 bg-white/85 backdrop-blur-xl border-b shadow-sm ${isDistressed ? 'border-blue-100' : 'border-gray-100'
           }`}
+        style={{ paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)' }}
       >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -526,7 +527,7 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
             >
               <div className="flex items-center gap-2 mb-3 ml-2">
                 <Zap size={12} className="text-amber-500" />
-                <span className="text-[10px] font-black text-gray-500 uppercase tracking-[0.2em]">
+                <span className="text-[10px] font-black text-gray-600 uppercase tracking-[0.2em]">
                   Quick Questions
                 </span>
               </div>
@@ -654,8 +655,9 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
         initial={{ y: 100 }}
         animate={{ y: 0 }}
         transition={{ type: 'spring', damping: 20 }}
-        className={`relative z-20 p-3 pb-8 sm:pb-12 border-t backdrop-blur-xl ${isDistressed ? 'bg-blue-50/80 border-blue-100' : 'bg-white/80 border-gray-100'
+        className={`relative z-20 p-3 border-t backdrop-blur-xl ${isDistressed ? 'bg-blue-50/85 border-blue-100' : 'bg-white/90 border-gray-100'
           }`}
+        style={{ paddingBottom: 'calc(max(var(--kd-safe-bottom), 16px) + 0.5rem)' }}
       >
         {/* Listening Overlay */}
         <AnimatePresence>

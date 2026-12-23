@@ -287,7 +287,7 @@ const LiveAudioScreen: React.FC<LiveAudioScreenProps> = ({ navigateTo, language,
     };
 
   return (
-    <div className={`h-full flex flex-col relative overflow-hidden bg-gradient-to-br ${theme.bgGradient} transition-all duration-1000`}>
+    <div className={`flex-1 min-h-0 h-full w-full flex flex-col relative overflow-hidden bg-gradient-to-br ${theme.bgGradient} transition-all duration-1000`}>
 
       {/* ========== ANIMATED BACKGROUND ========== */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
@@ -347,7 +347,8 @@ const LiveAudioScreen: React.FC<LiveAudioScreenProps> = ({ navigateTo, language,
       <motion.div
         initial={{ y: -50, opacity: 0 }}
         animate={{ y: 0, opacity: 1 }}
-        className="relative z-10 p-4 flex items-center justify-between"
+        className="relative z-10 px-4 pb-4 flex items-center justify-between"
+        style={{ paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)' }}
       >
         <motion.button
           whileTap={{ scale: 0.9 }}
@@ -494,7 +495,8 @@ const LiveAudioScreen: React.FC<LiveAudioScreenProps> = ({ navigateTo, language,
         initial={{ y: 100, opacity: 0 }}
         animate={{ y: 0, opacity: 1 }}
         transition={{ delay: 0.3 }}
-        className="relative z-10 p-6 pb-10 flex justify-center items-center gap-6"
+        className="relative z-10 px-6 pt-4 flex justify-center items-center gap-6"
+        style={{ paddingBottom: 'calc(max(var(--kd-safe-bottom), 16px) + 1rem)' }}
       >
         <AnimatePresence mode="wait">
           {isActive ? (

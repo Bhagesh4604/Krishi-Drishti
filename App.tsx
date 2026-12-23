@@ -19,7 +19,7 @@ import ProfileScreen from './screens/ProfileScreen';
 import SplashScreen from './screens/SplashScreen';
 import BottomNav from './components/BottomNav';
 import LandingScreen from './screens/LandingScreen';
-import { userService, weatherService, getUserLocation } from './src/services/api';
+import { userService, weatherService, getUserLocation, UserLocation } from './src/services/api';
 import { translations } from './translations';
 import { LanguageProvider } from './src/context/LanguageContext';
 
@@ -121,9 +121,6 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, Error
   }
 }
 
-import { Geolocation } from '@capacitor/geolocation';
-import { Capacitor } from '@capacitor/core';
-
 const AppContent: React.FC = () => {
   const [showSplash, setShowSplash] = useState(true);
   const [isVoiceActive, setIsVoiceActive] = useState(false);
@@ -133,35 +130,21 @@ const AppContent: React.FC = () => {
   const [visionMode, setVisionMode] = useState<VisionMode>('diagnosis');
   const [visionContext, setVisionContext] = useState({ cropType: '', growthStage: '', symptoms: '' });
 
-  // ── Coordinated non-blocking native permission check ──
-  // Camera permission is NOT requested here — it is strictly governed by the
-  // Camera Finite State Machine (CameraFSM) when the user navigates to the camera.
-  // This eliminates Android dialog race conditions and UI thread blocking on boot.
-  useEffect(() => {
-    const checkNativePerms = async () => {
-      try {
-        if (Capacitor.isNativePlatform()) {
-          const status = await Geolocation.checkPermissions();
-          if (status.location === 'prompt') {
-            // Non-blocking request only if unprompted
-            Geolocation.requestPermissions().catch(() => {});
-          }
-        }
-      } catch (err) {
-        console.warn('[App] Native geo permission check deferred:', err);
-      }
-    };
-    checkNativePerms();
-  }, []);
+  // Location permission is requested cleanly inside getUserLocation() when
+  // needed, avoiding competing startup permission prompts.
   const [selectedListing, setSelectedListing] = useState<any>(null);
   const [language, setLanguage] = useState<Language>('en');
   const [loading, setLoading] = useState(true);
   const [isGuestMode, setIsGuestMode] = useState(false);
   const [connectionError, setConnectionError] = useState(false);
   const [weather, setWeather] = useState<any>(null);
+  const [weatherError, setWeatherError] = useState<string | null>(null);
   const [locationName, setLocationName] = useState<string>("Locating...");
   const [userCoords, setUserCoords] = useState<{ lat: number; lng: number } | null>(null);
-  const locationFetched = useRef(false);
+  const locationRunRef = useRef(0);
+  const locationInFlightRef = useRef(false);
+  const reverseSeqRef = useRef(0);
+  const resolvedLocationRef = useRef<UserLocation | null>(null);
   const [fabMenuOpen, setFabMenuOpen] = useState(false);
   const [traceVerifyId, setTraceVerifyId] = useState<string | undefined>(undefined);
   const [screenData, setScreenData] = useState<any>(null);
@@ -232,13 +215,24 @@ const AppContent: React.FC = () => {
   useEffect(() => {
     if (!userCoords) return;
     console.log('[App] Re-fetching weather for coords:', userCoords.lat, userCoords.lng);
+    setWeatherError(null);
     weatherService.getWeather(userCoords.lat, userCoords.lng)
-      .then(wd => setWeather(wd))
-      .catch(e => console.error('[App] Weather refresh failed:', e?.message));
+      .then(wd => {
+        setWeather(wd);
+        setWeatherError(null);
+      })
+      .catch(e => {
+        console.error('[App] Weather refresh failed:', e?.message);
+        setWeatherError(e?.message || 'Unable to load weather forecast');
+      });
     // Also auto-refresh every 5 minutes
     const iv = setInterval(() => {
       weatherService.getWeather(userCoords.lat, userCoords.lng)
-        .then(wd => setWeather(wd)).catch(() => {});
+        .then(wd => {
+          setWeather(wd);
+          setWeatherError(null);
+        })
+        .catch(() => {});
     }, 5 * 60 * 1000);
     return () => clearInterval(iv);
   }, [userCoords]);
@@ -263,6 +257,66 @@ const AppContent: React.FC = () => {
     }
   };
 
+  /** Apply resolved coordinates to weather, user profile, and reverse-geocoded display name. */
+  const applyResolvedLocation = async (loc: UserLocation) => {
+    const prev = resolvedLocationRef.current;
+    const isSameCoords =
+      prev &&
+      Math.abs(prev.lat - loc.lat) < 0.0001 &&
+      Math.abs(prev.lng - loc.lng) < 0.0001 &&
+      prev.name === loc.name;
+    resolvedLocationRef.current = loc;
+    if (isSameCoords) return;
+
+    setUserCoords({ lat: loc.lat, lng: loc.lng });
+    setUser((currentUser) => {
+      if (!currentUser) return currentUser;
+      const updated = { ...currentUser, location: { lat: loc.lat, lng: loc.lng } };
+      try { localStorage.setItem('ks_profile_cache', JSON.stringify(updated)); } catch { /* ignore */ }
+      return updated;
+    });
+
+    const seq = ++reverseSeqRef.current;
+    if (loc.name) {
+      setLocationName(loc.name);
+      return;
+    }
+
+    try {
+      const locData = await weatherService.reverseGeocode(loc.lat, loc.lng);
+      if (seq !== reverseSeqRef.current) return;
+      if (locData && (locData.city || locData.district)) {
+        setLocationName(`${locData.city || ''}${locData.city && locData.district ? ', ' : ''}${locData.district || ''}`);
+        return;
+      }
+    } catch (e) {
+      console.warn('[App] Reverse geocode via backend failed:', e);
+    }
+    if (seq === reverseSeqRef.current) {
+      setLocationName(`${loc.lat.toFixed(2)}°N, ${loc.lng.toFixed(2)}°E`);
+    }
+  };
+
+  /** Start non-blocking location resolution with quick interim fallback and GPS upgrade. */
+  const refreshLocation = () => {
+    const runId = ++locationRunRef.current;
+    locationInFlightRef.current = true;
+    return getUserLocation((interimLoc) => {
+      if (runId !== locationRunRef.current) return;
+      applyResolvedLocation(interimLoc);
+    })
+      .then((finalLoc) => {
+        if (runId !== locationRunRef.current) return;
+        applyResolvedLocation(finalLoc);
+      })
+      .catch((e) => console.warn('[App] Location refresh failed:', e))
+      .finally(() => {
+        if (runId === locationRunRef.current) {
+          locationInFlightRef.current = false;
+        }
+      });
+  };
+
   useEffect(() => {
     console.log("[App] useEffect fired. showSplash:", showSplash);
     if (showSplash) return;
@@ -284,6 +338,9 @@ const AppContent: React.FC = () => {
 
       const token = localStorage.getItem('ks_token');
       log(`[App] Token found: ${!!token}`);
+
+      // Resolve location asynchronously without hardcoding Nagpur while waiting on GPS/permissions.
+      refreshLocation();
 
       // ── INSTANT STARTUP: restore cached profile synchronously so the UI
       // renders immediately without waiting on GPS/network. Fresh data is
@@ -316,18 +373,7 @@ const AppContent: React.FC = () => {
       }
 
       try {
-        // GPS can be slow — cap it at 4s so it never blocks startup
-        const location = await Promise.race([
-          getUserLocation(),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-        ]).catch(() => null);
-
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Timeout")), 60000)
-        );
-        timeoutPromise.catch(() => { });
-
-      if (token && !restoredFromCache) {
+        if (token && !restoredFromCache) {
           log("[App] Fetching profile...");
           try {
             const profile = await Promise.race([
@@ -342,7 +388,9 @@ const AppContent: React.FC = () => {
               (profile as any).crops = (profile.crops as string).split(',').filter(Boolean);
             }
 
-            if (location) profile.location = location;
+            if (resolvedLocationRef.current) {
+              profile.location = { lat: resolvedLocationRef.current.lat, lng: resolvedLocationRef.current.lng };
+            }
 
             // Cache the profile locally so app works even if backend is slow
             localStorage.setItem('ks_profile_cache', JSON.stringify(profile));
@@ -359,7 +407,9 @@ const AppContent: React.FC = () => {
             if (cachedRaw) {
               try {
                 const cached = JSON.parse(cachedRaw);
-                if (location) cached.location = location;
+                if (resolvedLocationRef.current) {
+                  cached.location = { lat: resolvedLocationRef.current.lat, lng: resolvedLocationRef.current.lng };
+                }
                 setUser(cached);
                 setCurrentScreen(cached.name ? 'home' : 'profile');
                 log("[App] Restored from local cache");
@@ -390,7 +440,9 @@ const AppContent: React.FC = () => {
                   language: language,
                   trust_score: 500
                 };
-                if (location) defaultProfile.location = location;
+                if (resolvedLocationRef.current) {
+                  defaultProfile.location = { lat: resolvedLocationRef.current.lat, lng: resolvedLocationRef.current.lng };
+                }
                 localStorage.setItem('ks_profile_cache', JSON.stringify(defaultProfile));
                 setUser(defaultProfile);
                 setCurrentScreen('home');
@@ -406,7 +458,9 @@ const AppContent: React.FC = () => {
               if (profile.crops && typeof profile.crops === 'string') {
                 (profile as any).crops = (profile.crops as string).split(',').filter(Boolean);
               }
-              if (location) profile.location = location;
+              if (resolvedLocationRef.current) {
+                profile.location = { lat: resolvedLocationRef.current.lat, lng: resolvedLocationRef.current.lng };
+              }
               localStorage.setItem('ks_profile_cache', JSON.stringify(profile));
               setUser(profile);
               log("[App] Background profile sync complete");
@@ -422,43 +476,6 @@ const AppContent: React.FC = () => {
               }
             });
         }
-
-        console.log("[App] Fetching weather/location...");
-        const lat = location?.lat || 21.1458;
-        const lng = location?.lng || 79.0882;
-
-        // Save coords so the weather re-fetch effect picks them up
-        setUserCoords({ lat, lng });
-
-        // ── Reverse geocode: always via backend (Nominatim + BigDataCloud fallback on server)
-        // Direct calls to external APIs like BigDataCloud fail on Android native due to
-        // CapacitorHttp routing and DNS resolution restrictions.
-        const resolveLocationName = async (lat: number, lng: number) => {
-          try {
-            const locData = await weatherService.reverseGeocode(lat, lng);
-            if (locData && (locData.city || locData.district)) {
-              setLocationName(`${locData.city || ''}${locData.city && locData.district ? ', ' : ''}${locData.district || ''}`);
-              return;
-            }
-          } catch (e) {
-            console.warn('[App] Reverse geocode via backend failed:', e);
-          }
-          // Final fallback: show rounded coordinates
-          setLocationName(`${lat.toFixed(2)}°N, ${lng.toFixed(2)}°E`);
-        };
-
-        if (!locationFetched.current) {
-          locationFetched.current = true;
-          resolveLocationName(lat, lng);
-        }
-
-        // Weather is now fetched reactively in the useEffect below
-        // (kept as one-shot fallback if GPS arrives before the effect)
-        weatherService.getWeather(lat, lng)
-          .then((wd) => { setWeather(wd); log("[App] Initial weather loaded"); })
-          .catch((e) => console.error("[App] Weather fetch failed:", e?.message || e));
-
-
       } catch (e: any) {
         log(`[App] Outer init error: ${e.message}`);
         console.error("[App] Init error:", e);
@@ -509,12 +526,14 @@ const AppContent: React.FC = () => {
   };
 
   const navigateTo = (screen: Screen, data?: any) => {
-    const protectedScreens: Screen[] = ['map', 'carbon-vault', 'crop-stress', 'landmark', 'soil-carbon', 'traceability', 'field-monitor'];
+    const protectedScreens: Screen[] = ['carbon-vault', 'crop-stress', 'soil-carbon', 'traceability', 'field-monitor'];
     
     // Check BOTH localStorage token AND in-memory user state.
     // On Android/Capacitor WebView, localStorage can sometimes appear empty
     // on app resume even when the user is authenticated. Checking user state
     // as a fallback prevents false "please log in" blocks.
+    // Note: 'landmark' and 'map' remain accessible so farmers can inspect/draw fields immediately;
+    // LandMarkingScreen prompts for sign-in only when saving to their account.
     const hasToken = !!localStorage.getItem('ks_token') || !!user;
 
     if (protectedScreens.includes(screen) && !hasToken) {
@@ -551,6 +570,9 @@ const AppContent: React.FC = () => {
   };
 
   const handleLogin = async () => {
+    if (!locationInFlightRef.current && (!resolvedLocationRef.current || resolvedLocationRef.current.source === 'fallback')) {
+      refreshLocation();
+    }
     try {
       setLoading(true);
       const profile = await userService.getProfile();
@@ -825,7 +847,21 @@ const AppContent: React.FC = () => {
       case 'insurance':
         return <InsuranceScreen navigateTo={navigateTo} t={t} />;
       case 'forecast':
-        return <ForecastScreen navigateTo={navigateTo} t={t} weather={weather} user={user} locationName={locationName} />;
+        return (
+          <ForecastScreen
+            navigateTo={navigateTo}
+            t={t}
+            weather={weather}
+            user={user}
+            locationName={locationName}
+            userCoords={userCoords}
+            weatherError={weatherError}
+            onWeatherLoaded={(wd) => {
+              setWeather(wd);
+              setWeatherError(null);
+            }}
+          />
+        );
       case 'live-audio':
         return <LiveAudioScreen navigateTo={navigateTo} language={language} t={t} />;
       case 'carbon-vault':
@@ -871,10 +907,12 @@ const AppContent: React.FC = () => {
     }
   };
 
-  const showNav = !['landing', 'auth', 'profile', 'market-detail', 'live-audio', 'carbon-vault', 'scheme-setu', 'landmark', 'chat', 'vision', 'vision-result', 'acoustic-scanner', 'traceability', 'trace-verify', 'field-monitor', 'corporate-dashboard', 'crop-cycle', 'smart-irrigation', 'digital-twin'].includes(currentScreen);
+  const showNav = !['landing', 'auth', 'profile', 'market-detail', 'forecast', 'live-audio', 'carbon-vault', 'scheme-setu', 'landmark', 'chat', 'vision', 'vision-result', 'acoustic-scanner', 'traceability', 'trace-verify', 'field-monitor', 'corporate-dashboard', 'crop-cycle', 'smart-irrigation', 'digital-twin'].includes(currentScreen);
+
+  const isFullHeightScreen = ['map', 'chat', 'live-audio', 'forecast', 'landmark', 'soil-carbon', 'traceability', 'trace-verify', 'field-monitor', 'corporate-dashboard', 'crop-cycle', 'marketplace', 'smart-irrigation'].includes(currentScreen);
 
   return (
-    <div className="min-h-screen w-full flex items-center justify-center relative"
+    <div className="h-[100dvh] w-full flex items-center justify-center relative overflow-hidden"
       style={{ background: 'linear-gradient(160deg, #020B06 0%, #031208 40%, #041A0E 100%)' }}>
 
       {/* Ambient glow */}
@@ -886,7 +924,7 @@ const AppContent: React.FC = () => {
 
       {/* App Frame */}
       <div
-        className="flex flex-col w-full max-w-md h-full min-h-screen sm:min-h-0 sm:h-[94vh] sm:max-h-[920px] relative overflow-hidden rounded-none sm:rounded-[2.5rem]"
+        className="flex flex-col w-full max-w-md h-full sm:h-[94vh] sm:max-h-[920px] relative overflow-hidden rounded-none sm:rounded-[2.5rem]"
         style={{
           background: currentScreen === 'map' ? '#F7F9F8' : showNav ? '#FFFFFF' : '#020B06',
           boxShadow: '0 2px 6px rgba(0,40,20,0.5), 0 16px 40px rgba(0,40,20,0.6), 0 60px 120px -20px rgba(0,0,0,0.8), 0 0 80px rgba(0,255,135,0.08)',
@@ -896,16 +934,19 @@ const AppContent: React.FC = () => {
       <main
         ref={mainScrollRef}
         onScroll={handleMainScroll}
-        className="flex-1 overflow-y-auto mobile-container relative flex flex-col"
+        className="flex-1 min-h-0 overflow-y-auto mobile-container relative flex flex-col"
         style={{
           paddingBottom: showNav
-            ? 'calc(4.75rem + env(safe-area-inset-bottom, 0px))'
-            : 'calc(0.75rem + env(safe-area-inset-bottom, 0px))',
+            ? 'calc(4.75rem + max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px)))'
+            : '0px',
           WebkitOverflowScrolling: 'touch',
         }}
       >
         <React.Suspense fallback={<ScreenFallback />}>
-          <div key={currentScreen} className="w-full min-h-full flex-1 flex flex-col">
+          <div
+            key={currentScreen}
+            className={isFullHeightScreen ? "w-full h-full flex-1 min-h-0 flex flex-col" : "w-full min-h-full flex-1 flex flex-col"}
+          >
             {renderScreen()}
           </div>
         </React.Suspense>

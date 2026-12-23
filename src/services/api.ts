@@ -503,6 +503,20 @@ export const aiService = {
       }
     );
     return response.data;
+  },
+  analyzeAudio: async (audioFile: File) => {
+    const formData = new FormData();
+    formData.append('file', audioFile, audioFile.name || 'acoustic_signature.wav');
+    const response = await resilientDispatcher.execute(
+      () => api.post<any>('/ai/analyze-audio', formData),
+      {
+        priority: PriorityLevel.CRITICAL,
+        maxRetries: 2,
+        timeoutMs: 45000,
+        initialDelayMs: 1500,
+      }
+    );
+    return response.data;
   }
 };
 

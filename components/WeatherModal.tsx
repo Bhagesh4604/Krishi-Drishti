@@ -21,7 +21,7 @@ const WeatherModal: React.FC<WeatherModalProps> = ({ weather, locationName, onCl
         else setBgClass('bg-gradient-to-b from-sky-400 via-sky-600 to-blue-900'); // Sunny
     }, [weather]);
 
-    if (!weather) return null;
+    if (!weather?.current) return null;
 
     // Helper to format hourly time
     const formatHour = (isoString: string) => {
@@ -37,9 +37,9 @@ const WeatherModal: React.FC<WeatherModalProps> = ({ weather, locationName, onCl
         return "Sunny";
     };
 
-    const currentTemp = Math.round(weather.current.temperature_2m);
-    const highTemp = Math.round(weather.daily.temperature_2m_max[0]);
-    const lowTemp = Math.round(weather.daily.temperature_2m_min[0]);
+    const currentTemp = Math.round(weather.current.temperature_2m ?? 0);
+    const highTemp = Math.round(weather.daily?.temperature_2m_max?.[0] ?? currentTemp);
+    const lowTemp = Math.round(weather.daily?.temperature_2m_min?.[0] ?? currentTemp);
 
     // Get next 24 hours of data
     const currentHourIndex = new Date().getHours();

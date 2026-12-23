@@ -133,6 +133,8 @@ const SoilCarbonModelScreen = ({ navigateTo }: { navigateTo: (screen: Screen) =>
         
         const startLat = centerLat - 0.003;
         const startLng = centerLng - 0.003;
+        const gridSize = 0.0005;
+        const grid: React.ReactNode[] = [];
 
         const pseudoRandom = (seed: number) => {
             let x = Math.sin(seed++) * 10000;

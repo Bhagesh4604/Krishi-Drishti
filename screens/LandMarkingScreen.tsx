@@ -187,7 +187,13 @@ const LandMarkingScreen: React.FC<LandMarkingScreenProps> = ({ navigation }) => 
 
     useEffect(() => {
         void locateCurrentPosition();
-        return () => { stopTracking(); };
+        const t1 = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 150);
+        const t2 = window.setTimeout(() => window.dispatchEvent(new Event('resize')), 450);
+        return () => {
+            window.clearTimeout(t1);
+            window.clearTimeout(t2);
+            stopTracking();
+        };
     }, []);
 
     useEffect(() => {
@@ -351,12 +357,13 @@ const LandMarkingScreen: React.FC<LandMarkingScreenProps> = ({ navigation }) => 
     const currentAreaAcres = currentAreaSqM * 0.000247105;
 
     return (
-        <div className="h-full bg-gray-900 flex flex-col relative z-50 overflow-hidden">
+        <div className="flex-1 min-h-0 h-full w-full bg-gray-900 flex flex-col relative z-50 overflow-hidden">
             {/* ========== PREMIUM HEADER WITH GLASSMORPHISM ========== */}
             <motion.div
                 initial={{ y: -100 }}
                 animate={{ y: 0 }}
-                className="absolute top-0 left-0 right-0 z-[500] p-4"
+                className="absolute top-0 left-0 right-0 z-[500] px-4 pb-4"
+                style={{ paddingTop: 'calc(max(var(--kd-safe-top), 12px) + 0.75rem)' }}
             >
                 <div className="bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl border border-white/50 px-4 py-3 flex items-center justify-between">
                     <div className="flex items-center gap-3">
@@ -481,7 +488,8 @@ const LandMarkingScreen: React.FC<LandMarkingScreenProps> = ({ navigation }) => 
                             initial={{ opacity: 0, scale: 0.5, y: -20 }}
                             animate={{ opacity: 1, scale: 1, y: 0 }}
                             exit={{ opacity: 0, scale: 0.5, y: -20 }}
-                            className="absolute top-24 right-4 z-[400]"
+                            className="absolute right-4 z-[400]"
+                            style={{ top: 'calc(max(var(--kd-safe-top), 12px) + 5.75rem)' }}
                         >
                             <div className="bg-gradient-to-br from-green-600 to-emerald-700 backdrop-blur-xl rounded-2xl shadow-2xl shadow-green-900/50 p-3 border border-green-400/30 min-w-[130px]">
                                 <div className="flex items-center gap-2 mb-1">
@@ -576,7 +584,8 @@ const LandMarkingScreen: React.FC<LandMarkingScreenProps> = ({ navigation }) => 
                     initial={{ y: -50, opacity: 0 }}
                     animate={{ y: 0, opacity: 1 }}
                     transition={{ delay: 0.2 }}
-                    className="absolute top-24 left-4 z-[400]"
+                    className="absolute left-4 z-[400]"
+                    style={{ top: 'calc(max(var(--kd-safe-top), 12px) + 5.75rem)' }}
                 >
                     <div className="bg-white/95 backdrop-blur-xl rounded-2xl shadow-2xl p-1.5 flex flex-col gap-1 border border-white/50">
                         {([
@@ -617,7 +626,8 @@ const LandMarkingScreen: React.FC<LandMarkingScreenProps> = ({ navigation }) => 
                     initial={{ y: 200 }}
                     animate={{ y: 0 }}
                     transition={{ type: 'spring', damping: 20, stiffness: 100 }}
-                    className="absolute bottom-4 left-4 right-4 z-[400]"
+                    className="absolute left-4 right-4 z-[400]"
+                    style={{ bottom: 'calc(max(var(--kd-safe-bottom), 12px) + 0.5rem)' }}
                 >
                     <div className="bg-white/95 backdrop-blur-xl rounded-3xl p-5 shadow-2xl border border-white/50 overflow-hidden relative">
                         {/* Decorative gradient blob */}

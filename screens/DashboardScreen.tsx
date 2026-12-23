@@ -528,7 +528,8 @@ const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigateTo, user, t, 
 
         transition={{ type: "spring", stiffness: 200, damping: 20 }}
 
-        className="px-6 pt-12 pb-6 flex justify-between items-start relative z-20"
+        className="px-6 pb-6 flex justify-between items-start relative z-20"
+        style={{ paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)' }}
 
       >
 

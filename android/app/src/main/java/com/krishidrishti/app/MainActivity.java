@@ -22,6 +22,7 @@ public class MainActivity extends BridgeActivity {
 
         // Allow mixed content (required for Capacitor https://localhost → http backend in dev)
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        settings.setMediaPlaybackRequiresUserGesture(false);
 
         // Pre-warm DNS resolution for the Render backend using the system's DNS resolver.
         // This resolves the host on a background thread as soon as the app opens.

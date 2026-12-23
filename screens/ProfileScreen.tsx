@@ -102,7 +102,7 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({ onComplete, onLogout, t, 
   const initials = name ? name.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase() : '🌱';
 
   return (
-    <div className="min-h-full flex flex-col relative" style={{ background: '#F5FBF7' }}>
+    <div className="flex-1 min-h-full w-full flex flex-col relative" style={{ background: '#F5FBF7' }}>
 
       {/* ══════════ HERO HEADER ══════════ */}
       <div className="relative shrink-0 overflow-hidden" style={{ background: 'linear-gradient(160deg, #011C0E 0%, #022D18 45%, #044726 100%)', paddingBottom: 64 }}>
@@ -118,7 +118,7 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({ onComplete, onLogout, t, 
             style={{ backgroundImage: 'linear-gradient(rgba(255,255,255,0.2) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,0.2) 1px,transparent 1px)', backgroundSize: '28px 28px' }} />
         </div>
 
-        <div className="relative z-10 px-5 pt-12">
+        <div className="relative z-10 px-5" style={{ paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)' }}>
           {/* Top row */}
           <div className="flex items-center justify-between mb-6">
             <button onClick={() => navigateTo('home')}

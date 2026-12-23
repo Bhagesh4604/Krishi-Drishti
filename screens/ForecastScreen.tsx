@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Screen, UserProfile } from '../types';
-import { MapPin, List, Wind, Droplets, Eye, Gauge, Thermometer, Sun, ArrowLeft, CloudRain, Cloud, CloudSnow, CloudLightning, Moon, CalendarDays } from 'lucide-react';
+import { MapPin, List, Wind, Droplets, Eye, Gauge, Thermometer, Sun, ArrowLeft, CloudRain, Cloud, CloudSnow, CloudLightning, Moon, CalendarDays, RefreshCw } from 'lucide-react';
+import { getUserLocation, weatherService } from '../src/services/api';
 
 interface ForecastScreenProps {
   navigateTo: (screen: Screen) => void;
@@ -8,6 +9,9 @@ interface ForecastScreenProps {
   weather?: any;
   user?: UserProfile | null;
   locationName?: string;
+  userCoords?: { lat: number; lng: number } | null;
+  weatherError?: string | null;
+  onWeatherLoaded?: (wd: any) => void;
 }
 
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -410,9 +414,36 @@ const PressureGauge: React.FC<{ hPa: number }> = ({ hPa }) => {
 };
 
 // ─── Sun arc ──────────────────────────────────────────────────────────────
+const parseSunTimestamp = (raw: string): number => {
+  if (!raw) return NaN;
+  const isoMs = new Date(raw).getTime();
+  if (!Number.isNaN(isoMs)) return isoMs;
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!m) return NaN;
+  let hh = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  const ampm = m[3].toUpperCase();
+  if (ampm === 'PM' && hh < 12) hh += 12;
+  if (ampm === 'AM' && hh === 12) hh = 0;
+  const d = new Date();
+  d.setHours(hh, mm, 0, 0);
+  return d.getTime();
+};
+
+const formatSunClock = (raw: string, fallback: string): string => {
+  const ts = parseSunTimestamp(raw);
+  if (Number.isNaN(ts)) return fallback;
+  const d = new Date(ts);
+  const h24 = d.getHours();
+  const h12 = h24 === 0 ? 12 : h24 > 12 ? h24 - 12 : h24;
+  const suffix = h24 >= 12 ? 'PM' : 'AM';
+  return `${h12}:${d.getMinutes().toString().padStart(2, '0')}${suffix}`;
+};
+
 const SunArc: React.FC<{ sunrise: string; sunset: string }> = ({ sunrise, sunset }) => {
-  const now=Date.now(), sr=new Date(sunrise).getTime(), ss=new Date(sunset).getTime();
-  const p  = Math.min(Math.max((now-sr)/(ss-sr),0),1);
+  const now=Date.now(), sr=parseSunTimestamp(sunrise), ss=parseSunTimestamp(sunset);
+  const rawP = (!Number.isNaN(sr) && !Number.isNaN(ss) && ss > sr) ? (now - sr) / (ss - sr) : 0.5;
+  const p  = Math.min(Math.max(rawP, 0), 1);
   const toR= (d:number)=>d*Math.PI/180;
   const cx=60, cy=55, r=40;
   const saR=toR(210), eaR=toR(330);
@@ -435,7 +466,57 @@ const SunArc: React.FC<{ sunrise: string; sunset: string }> = ({ sunrise, sunset
 // ════════════════════════════════════════════════════════════════
 //  MAIN COMPONENT
 // ════════════════════════════════════════════════════════════════
-const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, locationName }) => {
+const ForecastScreen: React.FC<ForecastScreenProps> = ({
+  navigateTo,
+  weather: propWeather,
+  user,
+  locationName,
+  userCoords,
+  weatherError,
+  onWeatherLoaded,
+}) => {
+  const [localWeather, setLocalWeather] = useState<any>(null);
+  const [isLoadingWeather, setIsLoadingWeather] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const weather = propWeather?.current && propWeather?.daily ? propWeather : localWeather;
+
+  const handleLoadWeather = async (force = false) => {
+    setIsLoadingWeather(true);
+    setFetchError(null);
+    try {
+      let coords = userCoords ?? user?.location ?? null;
+      if (!coords || force) {
+        try {
+          const loc = await getUserLocation();
+          if (loc) coords = { lat: loc.lat, lng: loc.lng };
+        } catch {
+          // Keep existing coords if GPS/IP lookup fails
+        }
+      }
+      const targetLat = coords?.lat ?? 12.9716;
+      const targetLng = coords?.lng ?? 77.5946;
+      const data = await weatherService.getWeather(targetLat, targetLng);
+      setLocalWeather(data);
+      onWeatherLoaded?.(data);
+    } catch (err: any) {
+      setFetchError(err?.message || 'Unable to load weather forecast. Please check your connection.');
+    } finally {
+      setIsLoadingWeather(false);
+    }
+  };
+
+  useEffect(() => {
+    const incomplete =
+      !propWeather?.current ||
+      !propWeather?.daily?.time?.length ||
+      !propWeather?.hourly?.time?.length ||
+      propWeather.daily.time.length < 7;
+    if (incomplete && !localWeather && !isLoadingWeather) {
+      void handleLoadWeather(false);
+    }
+  }, [propWeather, userCoords?.lat, userCoords?.lng]);
+
   const current = weather?.current;
   const daily   = weather?.daily;
   const hourly  = weather?.hourly;
@@ -462,9 +543,11 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
   const gMax    = allMax.length ? Math.max(...allMax.slice(0,10)) : 40;
 
   const now     = new Date();
-  const nowIdx  = hourly?.time ? hourly.time.findIndex((t: string) => new Date(t) >= now) : 0;
-  const hStart  = nowIdx >= 0 ? nowIdx : 0;
-  const hourSlice: string[] = hourly?.time?.slice(hStart, hStart+24) ?? [];
+  const hourlyTimes: string[] = Array.isArray(hourly?.time) ? hourly.time : [];
+  const rawIdx  = hourlyTimes.findIndex((t: string) => new Date(t) >= now);
+  const hStart  = rawIdx >= 0 ? rawIdx : Math.max(0, hourlyTimes.length - 24);
+  const hourSlice: string[] = hourlyTimes.slice(hStart, hStart + 24);
+  const dailyDays: string[] = Array.isArray(daily?.time) ? daily.time.slice(0, 10) : [];
 
   const themeBgFallback = getThemeBg(cond.theme);
 
@@ -492,17 +575,15 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
   const [aqi, setAqi] = useState<{ aqi:number; label:string; color:string; pm2_5:number; pm10:number }|null>(null);
   useEffect(()=>{
     if (!current) return;
-    const lat = (weather as any)?.latitude;
-    const lng = (weather as any)?.longitude;
-    if (!lat||!lng) return;
-    const LIVE_BACKEND_URL = 'https://krishi-drishti-api.onrender.com/api';
-    const base = import.meta.env.VITE_API_URL || LIVE_BACKEND_URL;
-    fetch(`${base}/weather/airquality?lat=${lat}&lng=${lng}`)
-      .then(r=>r.json()).then(setAqi).catch(()=>{});
-  },[current]);
+    const lat = (weather as any)?.latitude ?? userCoords?.lat ?? user?.location?.lat;
+    const lng = (weather as any)?.longitude ?? userCoords?.lng ?? user?.location?.lng;
+    if (!lat || !lng) return;
+    weatherService.getAirQuality(lat, lng).then(setAqi).catch(()=>{});
+  },[current, (weather as any)?.latitude, (weather as any)?.longitude, userCoords?.lat, userCoords?.lng]);
 
   return (
-    <div style={{ position:'relative', height:'100vh', overflow:'hidden', background: themeBgFallback,
+    <div style={{ position:'relative', flex:1, minHeight:0, height:'100%', width:'100%', overflow:'hidden', background: themeBgFallback,
+      display:'flex', flexDirection:'column',
       fontFamily:'-apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif' }}>
 
       {/* ── Procedural Live Background ── */}
@@ -511,19 +592,19 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
       </div>
 
       {/* ── Scrollable content ── */}
-      <div style={{ position:'relative', zIndex:10, height:'100vh', overflowY:'auto', paddingBottom:100 }}
+      <div style={{ position:'relative', zIndex:10, flex:1, minHeight:0, height:'100%', overflowY:'auto', paddingBottom:'calc(max(var(--kd-safe-bottom), 16px) + 2rem)' }}
         className="[scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
 
         {/* Back button */}
         <button onClick={()=>navigateTo('home')}
-          style={{ position:'absolute', top:52, left:16, zIndex:20, width:34, height:34,
+          style={{ position:'absolute', top:'calc(max(var(--kd-safe-top), 24px) + 0.75rem)', left:16, zIndex:20, width:36, height:36,
             borderRadius:'50%', background:'rgba(255,255,255,0.2)', backdropFilter:'blur(10px)',
             border:'1px solid rgba(255,255,255,0.3)', display:'flex', alignItems:'center', justifyContent:'center' }}>
           <ArrowLeft size={18} color="white"/>
         </button>
 
         {/* ════ HERO ════ */}
-        <header style={{ paddingTop:84, paddingBottom:40, textAlign:'center' }}>
+        <header style={{ paddingTop:'calc(max(var(--kd-safe-top), 24px) + 3.25rem)', paddingBottom:32, textAlign:'center' }}>
           <p style={{ fontSize:15, fontWeight:500, letterSpacing:'0.05em', color:'white',
             textTransform:'uppercase', marginBottom:0, textShadow:'0 1px 4px rgba(0,0,0,0.3)' }}>{district}</p>
           <h1 style={{ fontSize:42, fontWeight:300, color:'white', margin:'0 0 4px',
@@ -587,21 +668,22 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
           )}
 
           {/* ════ 10-DAY ════ */}
-          {has && daily?.time && (
+          {has && dailyDays.length > 0 && (
             <Glass>
-              <SectionHeader icon={<CalendarDays size={16}/>} label="10-Day Forecast"/>
+              <SectionHeader icon={<CalendarDays size={16}/>} label={`${dailyDays.length}-Day Forecast`}/>
               <div style={{ padding:'4px 16px' }}>
-                {daily.time.slice(0,10).map((date:string,i:number)=>{
+                {dailyDays.map((date:string,i:number)=>{
                   let dc = daily.weather_code?.[i] ?? 0;
                   const dMax = Math.round(daily.temperature_2m_max?.[i]??0);
                   const dMin = Math.round(daily.temperature_2m_min?.[i]??0);
                   const dP   = daily.precipitation_probability_max?.[i]??0;
                   const dWind = daily.wind_speed_10m_max?.[i]??0;
                   if (dWind > 30 && dP < 20) dc = 100;
-                  const label= i===0?'Today':SHORT_DAYS[new Date(date).getDay()];
+                  const parsedDay = new Date(`${date}T12:00:00`);
+                  const label= i===0?'Today': (Number.isNaN(parsedDay.getTime()) ? date : SHORT_DAYS[parsedDay.getDay()]);
                   return (
                     <div key={date} style={{ display:'flex', alignItems:'center', padding:'12px 0',
-                      borderBottom: i<9?'1px solid rgba(255,255,255,0.2)':'none' }}>
+                      borderBottom: i < dailyDays.length - 1 ? '1px solid rgba(255,255,255,0.2)' : 'none' }}>
                       <span style={{ width:60, fontSize:19, fontWeight:500, color:'white', textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>{label}</span>
                       <div style={{ width:48, display:'flex', flexDirection:'column', alignItems:'center', filter:'drop-shadow(0px 2px 4px rgba(0,0,0,0.2))' }}>
                         {getWeatherIcon(dc, 1, 24)}
@@ -665,11 +747,11 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
                     <SectionHeader icon={<Sun size={15}/>} label="Sunset"/>
                     <div style={{ padding:'12px 0 4px' }}>
                       <p style={{ fontSize:28, fontWeight:300, color:'white', margin:'0 0 6px', textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>
-                        {(()=>{ const d=new Date(daily.sunset[0]); const h=d.getHours(); return `${h>12?h-12:h}:${d.getMinutes().toString().padStart(2,'0')}PM`; })()}
+                        {formatSunClock(daily.sunset[0], '--:--PM')}
                       </p>
                       <SunArc sunrise={daily.sunrise[0]} sunset={daily.sunset[0]}/>
                       <p style={{ fontSize:13, color:'rgba(255,255,255,0.9)', margin:0, textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>
-                        Sunrise: {(()=>{ const d=new Date(daily.sunrise[0]); return `${d.getHours()}:${d.getMinutes().toString().padStart(2,'0')}AM`; })()}
+                        Sunrise: {formatSunClock(daily.sunrise[0], '--:--AM')}
                       </p>
                     </div>
                   </div>
@@ -738,12 +820,13 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
                   <SectionHeader icon={<span style={{fontSize:14}}>📊</span>} label="Averages"/>
                   {(()=>{
                     const todayMax=daily?.temperature_2m_max?.[0];
-                    const avg10=daily?.temperature_2m_max?Math.round(daily.temperature_2m_max.slice(0,10).reduce((a:number,b:number)=>a+b,0)/10):'--';
-                    const diff=todayMax?Math.round(todayMax-Number(avg10)):0;
+                    const daySlice = daily?.temperature_2m_max?.slice(0, 10) ?? [];
+                    const avg10 = daySlice.length ? Math.round(daySlice.reduce((a:number,b:number)=>a+b,0) / daySlice.length) : '--';
+                    const diff = (todayMax !== undefined && avg10 !== '--') ? Math.round(todayMax - Number(avg10)) : 0;
                     return <>
                       <p style={{ fontSize:38, fontWeight:300, color:'white', margin:'12px 0 0', textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>{diff>0?`+${diff}`:diff}°</p>
                       <p style={{ fontSize:13, color:'rgba(255,255,255,0.9)', margin:'4px 0 16px', textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>from avg high</p>
-                      {[['Today',`H:${todayMax?Math.round(todayMax):'--'}°`],['10-day avg',`H:${avg10}°`]].map(([k,v])=>(
+                      {[['Today',`H:${todayMax?Math.round(todayMax):'--'}°`],[`${daySlice.length || 10}-day avg`,`H:${avg10}°`]].map(([k,v])=>(
                         <div key={k} style={{ display:'flex', justifyContent:'space-between', marginBottom:6 }}>
                           <span style={{ fontSize:13, color:'rgba(255,255,255,0.8)' }}>{k}</span>
                           <span style={{ fontSize:13, fontWeight:600, color:'white', textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>{v}</span>
@@ -815,11 +898,39 @@ const ForecastScreen: React.FC<ForecastScreenProps> = ({ navigateTo, weather, lo
             </Glass>
           )}
 
-          {/* No data */}
+          {/* No data / Error + Retry */}
           {!has && (
-            <Glass style={{ padding:'80px 24px', textAlign:'center' }}>
-              <p style={{ fontSize:17, color:'white', margin:0, textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>Loading weather data…</p>
-              <p style={{ fontSize:14, color:'rgba(255,255,255,0.7)', marginTop:12 }}>Allow location access for accurate forecast.</p>
+            <Glass style={{ padding:'56px 24px', textAlign:'center' }}>
+              <p style={{ fontSize:17, fontWeight:600, color:'white', margin:0, textShadow:'0 1px 2px rgba(0,0,0,0.2)' }}>
+                {isLoadingWeather ? 'Loading weather data…' : (fetchError || weatherError) ? 'Weather forecast is unavailable' : 'Loading weather data…'}
+              </p>
+              <p style={{ fontSize:13, color:'rgba(255,255,255,0.8)', marginTop:10, lineHeight:1.5 }}>
+                {isLoadingWeather
+                  ? 'Fetching live hourly & 10-day conditions for your location.'
+                  : (fetchError || weatherError || 'Allow location access or tap Retry to fetch live forecast.')}
+              </p>
+              {!isLoadingWeather && (
+                <button
+                  type="button"
+                  onClick={() => void handleLoadWeather(true)}
+                  style={{
+                    marginTop: 18,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '10px 20px',
+                    borderRadius: 999,
+                    background: 'rgba(255,255,255,0.25)',
+                    border: '1px solid rgba(255,255,255,0.45)',
+                    color: 'white',
+                    fontSize: 13,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <RefreshCw size={14} /> Retry Forecast
+                </button>
+              )}
             </Glass>
           )}
         </div>

@@ -4,7 +4,7 @@ import { motion, AnimatePresence, useMotionValue, useTransform, useSpring } from
 import { 
   ChevronRight, ArrowRight, Globe, Leaf, Sprout, Satellite, 
   BrainCircuit, Coins, Shield, Zap, Users, Award, TrendingUp, Star,
-  Droplet, Wind, Sun, Activity
+  Droplet, Wind, Sun, Activity, Database
 } from 'lucide-react';
 import { languages } from '../translations';
 

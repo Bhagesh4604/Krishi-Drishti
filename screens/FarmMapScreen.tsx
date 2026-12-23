@@ -109,10 +109,16 @@ const FarmMapScreen: React.FC<FarmMapScreenProps> = ({ navigateTo }) => {
   }, [selectedPlot]);
 
   return (
-    <div className="h-full flex flex-col relative overflow-hidden font-sans" style={{ background: '#F7F9F8', fontFamily: 'Inter, sans-serif' }}>
+    <div className="flex-1 min-h-0 h-full w-full flex flex-col relative overflow-hidden font-sans" style={{ background: '#F7F9F8', fontFamily: 'Inter, sans-serif' }}>
       
       {/* 1. Header */}
-      <div className="px-5 pt-12 pb-4 flex justify-between items-center bg-white sticky top-0 z-20" style={{ borderBottom: '1px solid #F0F0F0' }}>
+      <div
+        className="px-5 pb-4 flex justify-between items-center bg-white sticky top-0 z-20"
+        style={{
+          borderBottom: '1px solid #F0F0F0',
+          paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)',
+        }}
+      >
         <button className="p-2 bg-gray-50 rounded-full border border-gray-200 text-gray-600">
           <Search size={16} style={{ color: '#001A11' }} />
         </button>

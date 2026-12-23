@@ -587,6 +587,18 @@ html.dark-theme-override .no-invert {
 
   --radius: 0.5rem;
 
+  /* Safe-area fallbacks: Capacitor SystemBars sets --safe-area-inset-* on Android WebView */
+  --kd-safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  --kd-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+
+}
+
+.safe-top-pad {
+  padding-top: calc(max(var(--kd-safe-top), 24px) + 0.75rem);
+}
+
+.safe-bottom-pad {
+  padding-bottom: calc(max(var(--kd-safe-bottom), 12px) + 0.75rem);
 }
 
 

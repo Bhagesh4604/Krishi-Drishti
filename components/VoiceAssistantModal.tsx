@@ -260,7 +260,7 @@ const VoiceAssistantModal: React.FC<VoiceAssistantModalProps> = ({ isOpen, onClo
             className="absolute inset-0 z-[100] flex min-h-0 flex-col overflow-hidden rounded-none text-white animate-in fade-in duration-200 sm:rounded-[2.5rem]"
             style={{ background: 'radial-gradient(ellipse at 50% 38%, rgba(0,187,120,0.08), transparent 46%), #05120B' }}
         >
-            <header className="shrink-0 flex items-center justify-between gap-3 border-b border-white/[0.06] px-4 py-4 sm:px-6 sm:py-5">
+            <header className="shrink-0 flex items-center justify-between gap-3 border-b border-white/[0.06] px-4 pt-[calc(1rem+env(safe-area-inset-top,0px))] pb-4 sm:px-6 sm:pt-[calc(1.25rem+env(safe-area-inset-top,0px))] sm:pb-5">
                 <div className="flex items-center gap-2">
                     <Sparkles size={17} className="text-teal-400" />
                     <span className="text-sm font-bold tracking-[0.14em] uppercase text-teal-300">Krishi Drishti AI</span>

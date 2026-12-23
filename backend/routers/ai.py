@@ -25,8 +25,10 @@ from ..services.agri_tutor import fallback_answer, LANGUAGES
 from ..services.weather_fetcher import get_bioclimatic_data
 from ..ml_models.soc_model import train_soc_model
 from ..ml_models.local_disease_predictor import predict as _local_predict
+from ..services.bioacoustic import analyze_bioacoustic_audio, MAX_AUDIO_BYTES
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
+root_audio_router = APIRouter(tags=["ai"])
 
 from ..rate_limiter import limiter
 
@@ -780,3 +782,57 @@ async def diagnose_crop(
             except Exception:
                 pass
         return _safe_delayed_fallback("AI service response")
+
+
+@limiter.limit("20/minute")
+async def _handle_analyze_audio(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    Bioacoustic pest scanner endpoint (mounted at both /api/ai/analyze-audio and /analyze-audio).
+    Combines PCM WAV spectral DSP analysis with Gemini multimodal audio screening.
+    """
+    from fastapi import HTTPException
+
+    try:
+        audio_bytes = await file.read()
+    except Exception as read_err:
+        raise HTTPException(status_code=400, detail=f"Failed to read audio upload: {read_err}")
+
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio file exceeds the 15 MB upload limit.")
+
+    try:
+        return await analyze_bioacoustic_audio(
+            audio_bytes=audio_bytes,
+            filename=file.filename or "acoustic_signature.wav",
+            content_type=file.content_type or "",
+            timeout_seconds=GEMINI_INFERENCE_TIMEOUT,
+        )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        logger.exception("[analyze-audio] Unexpected analysis failure: %s", exc)
+        raise HTTPException(status_code=500, detail="Bioacoustic analysis failed unexpectedly.")
+
+
+@router.post("/analyze-audio")
+async def analyze_audio_api(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    return await _handle_analyze_audio(request=request, file=file, current_user=current_user)
+
+
+@root_audio_router.post("/analyze-audio")
+async def analyze_audio_root(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    return await _handle_analyze_audio(request=request, file=file, current_user=current_user)
+
+

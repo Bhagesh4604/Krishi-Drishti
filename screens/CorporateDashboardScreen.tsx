@@ -153,7 +153,13 @@ const CorporateDashboardScreen: React.FC<Props> = ({ navigateTo }) => {
     <div className="h-full flex flex-col overflow-hidden" style={{ background: '#F7F9F8' }}>
 
       {/* ── Header ─────────────────────────────────────────────────────────── */}
-      <div className="flex-shrink-0 px-4 pt-5 pb-3 flex items-center gap-3 bg-white" style={{ borderBottom: '1px solid #F0F0F0' }}>
+      <div
+        className="flex-shrink-0 px-4 pb-3 flex items-center gap-3 bg-white"
+        style={{
+          borderBottom: '1px solid #F0F0F0',
+          paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)',
+        }}
+      >
         <button onClick={() => navigateTo('home')} className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 transition-colors" style={{ background: '#F5F5F5', border: '1px solid #EBEBEB' }}>
           <ArrowLeft size={16} style={{ color: '#001A11' }} />
         </button>

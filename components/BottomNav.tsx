@@ -21,7 +21,7 @@ const BottomNav: React.FC<BottomNavProps> = ({ currentScreen, onNavigate, visibl
     <div
       className="absolute bottom-0 left-1/2 -translate-x-1/2 w-full max-w-md px-4 pt-8 z-30 pointer-events-none"
       style={{
-        paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))',
+        paddingBottom: 'calc(0.75rem + max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px)))',
       }}
     >
       {/* ══ Sleek Floating Glass Dock ══ */}

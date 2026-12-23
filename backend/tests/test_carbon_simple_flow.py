@@ -668,3 +668,114 @@ def test_ai_status_endpoint_reports_non_secret_probe(isolated_client, monkeypatc
     res_ok = client.get("/api/ai/status")
     assert res_ok.status_code == 200
     assert res_ok.json()["probe_ok"] is True
+
+
+def _make_test_wav(freq_hz: float, duration_sec: float = 1.0, amplitude: float = 0.25, sample_rate: int = 16000) -> bytes:
+    """Create a 16-bit mono PCM WAV buffer in memory for acoustic scanner tests."""
+    import wave
+    import numpy as np
+
+    t = np.linspace(0.0, duration_sec, int(sample_rate * duration_sec), endpoint=False, dtype=np.float32)
+    signal = amplitude * np.sin(2.0 * np.pi * freq_hz * t) if amplitude > 0 else np.zeros_like(t)
+    pcm = np.clip(signal * 32767.0, -32768, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def test_bioacoustic_endpoints_dsp_and_validation(isolated_client, monkeypatch):
+    """Verify both /api/ai/analyze-audio and /analyze-audio handle silence, stridulation, speech, and invalid files."""
+    import backend.services.bioacoustic as bioacoustic_svc
+
+    client = isolated_client["client"]
+    monkeypatch.setattr(bioacoustic_svc, "get_gemini_api_key", lambda: "")
+
+    # 1. Near-silent clip -> honest negative without hallucination
+    silent_wav = _make_test_wav(0.0, duration_sec=0.8, amplitude=0.0)
+    res_silent = client.post(
+        "/api/ai/analyze-audio",
+        files={"file": ("silent.wav", silent_wav, "audio/wav")},
+    )
+    assert res_silent.status_code == 200, res_silent.text
+    body_silent = res_silent.json()
+    assert body_silent["pest_detected"] is False
+    assert body_silent["pest_type"] == "None"
+    assert body_silent["heuristic"] is True
+
+    # 2. Low-frequency hum / voice fundamental (220 Hz) -> negative ambient classification
+    low_wav = _make_test_wav(220.0, duration_sec=1.0, amplitude=0.25)
+    res_low = client.post(
+        "/analyze-audio",
+        files={"file": ("voice_hum.wav", low_wav, "audio/wav")},
+    )
+    assert res_low.status_code == 200, res_low.text
+    assert res_low.json()["pest_detected"] is False
+
+    # 3. 3.5 kHz insect stridulation band -> Locust / Cricket detected on both routes
+    insect_wav = _make_test_wav(3500.0, duration_sec=1.0, amplitude=0.25)
+    res_pest = client.post(
+        "/api/ai/analyze-audio",
+        files={"file": ("insect.wav", insect_wav, "audio/wav")},
+    )
+    assert res_pest.status_code == 200, res_pest.text
+    body_pest = res_pest.json()
+    assert body_pest["pest_detected"] is True
+    assert body_pest["pest_type"] == "Locust / Cricket"
+    assert body_pest["spectral_metrics"]["dominant_frequency_hz"] >= 3400
+    assert body_pest["recommended_action"]
+
+    res_root = client.post(
+        "/analyze-audio",
+        files={"file": ("insect.wav", insect_wav, "audio/wav")},
+    )
+    assert res_root.status_code == 200, res_root.text
+    assert res_root.json()["pest_type"] == "Locust / Cricket"
+
+    # 4. Non-audio upload rejected cleanly with HTTP 400
+    res_bad = client.post(
+        "/api/ai/analyze-audio",
+        files={"file": ("notes.txt", b"hello world", "text/plain")},
+    )
+    assert res_bad.status_code == 400
+
+
+def test_bioacoustic_gemini_multimodal_path(isolated_client, monkeypatch):
+    """When Gemini returns structured JSON for non-silent audio, endpoint preserves Gemini classification + DSP metrics."""
+    import backend.services.bioacoustic as bioacoustic_svc
+
+    client = isolated_client["client"]
+
+    class _FakeModels:
+        def generate_content(self, model, contents):
+            class _Resp:
+                text = (
+                    '{"pest_detected": true, "confidence": 0.87, "pest_type": "Cicada / Leafhopper", '
+                    '"summary": "High-pitched rhythmic insect stridulation around 5.2 kHz.", '
+                    '"recommended_action": "Install yellow sticky traps and apply neem oil 3 mL/L."}'
+                )
+
+            return _Resp()
+
+    class _FakeClient:
+        models = _FakeModels()
+
+    monkeypatch.setattr(bioacoustic_svc, "get_gemini_api_key", lambda: "AIzaFakeKeyForUnitTest")
+    monkeypatch.setattr(bioacoustic_svc, "build_genai_client", lambda api_key, genai_mod: _FakeClient())
+
+    cicada_wav = _make_test_wav(5200.0, duration_sec=0.8, amplitude=0.25)
+    res = client.post(
+        "/api/ai/analyze-audio",
+        files={"file": ("cicada.wav", cicada_wav, "audio/wav")},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["pest_detected"] is True
+    assert data["pest_type"] == "Cicada / Leafhopper"
+    assert data["confidence"] == 0.87
+    assert data["heuristic"] is False
+    assert data["analysis_method"] == "Gemini Bioacoustic AI"
+    assert data["spectral_metrics"]["dominant_frequency_hz"] >= 5000

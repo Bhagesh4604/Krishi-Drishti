@@ -9,7 +9,7 @@ interface SmartIrrigationScreenProps {
 }
 
 interface IrrigationSchedule {
-  day: int;
+  day: number;
   day_name: string;
   should_irrigate: boolean;
   duration_minutes: number;

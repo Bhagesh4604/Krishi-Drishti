@@ -92,10 +92,16 @@ const SchemeSetuScreen: React.FC<SchemeSetuScreenProps> = ({ navigateTo, user, t
   };
 
   return (
-    <div className="bg-white min-h-full flex flex-col" style={{ fontFamily: 'Inter, sans-serif' }}>
+    <div className="bg-white flex-1 min-h-full w-full flex flex-col" style={{ fontFamily: 'Inter, sans-serif' }}>
 
       {/* ─── HEADER ─── */}
-      <div className="px-5 pt-12 pb-4 flex items-center gap-3 sticky top-0 bg-white z-20" style={{ borderBottom: '1px solid #F0F0F0' }}>
+      <div
+        className="px-5 pb-4 flex items-center gap-3 sticky top-0 bg-white z-20"
+        style={{
+          borderBottom: '1px solid #F0F0F0',
+          paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.75rem)',
+        }}
+      >
         <button
           onClick={() => navigateTo('home')}
           className="w-8 h-8 flex items-center justify-center rounded-full active:scale-95 transition-transform flex-shrink-0"
