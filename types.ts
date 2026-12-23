@@ -19,6 +19,7 @@ export interface UserProfile {
 export interface ChatMessage {
   role: 'user' | 'model' | 'system';
   text: string;
+  source?: string;
   isIntervention?: boolean;
   interventionType?: 'debt_relief' | 'helpline';
 }

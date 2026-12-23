@@ -608,7 +608,7 @@ def test_twilio_rest_otp_dispatch_formats_e164_and_handles_spaces(monkeypatch):
 
 
 def test_gemini_client_handles_vertex_express_and_ai_studio_keys(monkeypatch):
-    """Vertex Express AQ. keys must pass vertexai=True, while AIza keys use standard Gemini API mode."""
+    """AI Studio keys use the Developer API unless Vertex Express is explicitly selected."""
     from types import SimpleNamespace
     from backend.services.gemini_client import build_genai_client, get_gemini_mode_info
 
@@ -622,16 +622,22 @@ def test_gemini_client_handles_vertex_express_and_ai_studio_keys(monkeypatch):
 
     monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "AQ.FakeVertexExpressToken12345678901234567890123456")
+    assert get_gemini_mode_info() == {"gemini_configured": True, "gemini_mode": "ai_studio"}
+    build_genai_client(genai_mod=_FakeGenai)
+    assert calls[-1]["vertexai"] is False
+
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
     info_vx = get_gemini_mode_info()
     assert info_vx == {"gemini_configured": True, "gemini_mode": "vertex_express"}
     c1 = build_genai_client(genai_mod=_FakeGenai)
     assert c1.vertexai is True
 
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyFakeAiStudioKey12345678901234567")
     info_std = get_gemini_mode_info()
     assert info_std == {"gemini_configured": True, "gemini_mode": "ai_studio"}
     c2 = build_genai_client(genai_mod=_FakeGenai)
-    assert "vertexai" not in calls[-1]
+    assert calls[-1]["vertexai"] is False
 
 
 def test_ai_status_endpoint_reports_non_secret_probe(isolated_client, monkeypatch):

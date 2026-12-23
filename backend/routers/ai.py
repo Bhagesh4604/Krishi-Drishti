@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 import os
 import logging
+import asyncio
 
 try:
     from google import genai
@@ -20,6 +21,7 @@ from ..dependencies import get_current_user, get_current_user_optional
 from ..services.gemini_client import build_genai_client, get_gemini_api_key, get_gemini_mode_info
 from ..services.satellite import get_real_satellite_data
 from ..services.rag_indexer import get_rag_engine
+from ..services.agri_tutor import fallback_answer, LANGUAGES
 from ..services.weather_fetcher import get_bioclimatic_data
 from ..ml_models.soc_model import train_soc_model
 from ..ml_models.local_disease_predictor import predict as _local_predict
@@ -66,8 +68,10 @@ class GeminiWrapper:
                 if resp and resp.text:
                     return resp
             except Exception as e:
-                logger.warning("[GeminiWrapper] Model %s failed: %s. Trying next candidate...", m, e)
+                logger.warning("[GeminiWrapper] Model %s failed (%s).", m, type(e).__name__)
                 last_exc = e
+                if getattr(e, "code", None) in (401, 403):
+                    break
         if last_exc:
             raise last_exc
         raise RuntimeError("All configured Gemini models failed to generate content.")
@@ -346,14 +350,17 @@ async def train_soc_calibration(
 
 class ChatRequest(BaseModel):
     message: str
+    language: Optional[str] = None
+    mode: Optional[str] = None
 
 
 def _query_local_agri_service(message: str, language: str) -> dict | None:
     """
-    Connect to local AgriculturelLLM microservice (agri_ai_service) if running on port 8001.
-    Allows local LLaMA-3 (Dhenu) with full agricultural context & regional TTS.
+    Connect to the optional agricultural model service when explicitly configured.
     """
-    service_url = os.getenv("AGRI_AI_SERVICE_URL", "http://127.0.0.1:8001/agent")
+    service_url = (os.getenv("AGRI_AI_SERVICE_URL") or "").strip()
+    if not service_url:
+        return None
     try:
         import httpx
         with httpx.Client(timeout=3.0) as client:
@@ -372,8 +379,8 @@ def _query_local_agri_service(message: str, language: str) -> dict | None:
 @limiter.limit("20/minute")
 @router.post("/chat")
 async def ai_chat(
-    _req: Request,
-    request: ChatRequest,
+    request: Request,
+    body: ChatRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -387,22 +394,27 @@ async def ai_chat(
         rag_context = ""
         try:
             engine = get_rag_engine()
-            rag_results = engine.search(request.message, top_k=3, alpha=0.6)
+            stop_words = {"what", "when", "where", "which", "how", "why", "should", "could", "would", "about", "with", "from", "this", "that", "have", "does", "will", "farm", "farmer", "crop", "crops", "please", "tell", "give", "the", "and", "for", "are", "can", "you", "my", "to", "is", "in", "of", "a"}
+            query_terms = {word.lower() for word in _re.findall(r"[^\W\d_]+", body.message) if len(word) > 2} - stop_words
+            rag_results = [
+                res for res in engine.search(body.message, top_k=6, alpha=0.6)
+                if res["score"] > 0 and query_terms.intersection(
+                    word.lower() for word in _re.findall(r"[^\W\d_]+", res["content"])
+                )
+            ][:3]
             if rag_results:
-                rag_context = "\n--- Verified Agricultural Knowledge Base References ---\n"
+                rag_context = "\n--- Agricultural Knowledge Base References ---\n"
                 for res in rag_results:
-                    rag_context += f"Ã¢â‚¬Â¢ {res['content']}\n"
+                    rag_context += f"- {res['content']}\n"
                 rag_context += "--- End of References ---\n"
         except Exception as rag_err:
             print(f"[AI Chat] RAG retrieval failed: {rag_err}")
 
         # 3. Build user profile context for Gemini
         user_crops = current_user.crops or "Not specified"
-        user_lang_map = {
-            'en': 'English', 'hi': 'Hindi', 'mr': 'Marathi', 'bn': 'Bengali',
-            'te': 'Telugu', 'ta': 'Tamil', 'pa': 'Punjabi', 'kn': 'Kannada'
-        }
-        user_lang_name = user_lang_map.get(current_user.language or 'en', 'English')
+        language_code = body.language or current_user.language or 'en'
+        language_code = language_code if language_code in LANGUAGES else 'en'
+        user_lang_name = LANGUAGES[language_code]
 
         system_prompt = f"""You are Krishi-AI, an expert agricultural advisor for Indian farmers.
 
@@ -414,35 +426,43 @@ FARMER PROFILE:
 - Category: {current_user.category or 'General'}
 - Land: {current_user.land_size or 'Unknown'} acres
 
-KNOWLEDGE BASE (use these facts to ground your answer Ã¢â‚¬â€ do NOT ignore them):
+KNOWLEDGE BASE (use only passages relevant to the current question):
 {rag_context}
 
 INSTRUCTIONS:
-1. Answer specifically for the farmer's crops and district.
-2. Give actionable, practical advice Ã¢â‚¬â€ not generic text.
-3. Cite specific numbers (kg/ha, dosage, timing) when relevant.
-4. If the knowledge base has relevant data, ALWAYS use it.
+1. Answer the current question directly. Use the farmer profile only when relevant.
+2. Give actionable, practical advice tailored to the question.
+3. Give numbers only when supported and appropriate for the location and conditions. For pesticide use, advise checking the locally approved label and consulting an agronomist.
+4. Use reference passages only if they address the current question. Use earlier messages for relevant follow-up context. Never repeat an earlier answer unless the current question calls for it.
 5. Respond ENTIRELY in {user_lang_name}. Do not mix languages.
-6. Keep answers concise Ã¢â‚¬â€ 3Ã¢â‚¬â€œ5 sentences max unless a detailed list is needed.
+6. Keep answers concise, around 3 to 5 sentences unless a detailed list is needed.
 """
         
         chat_history = "\n".join([f"{msg.role}: {msg.text}" for msg in history])
-        full_prompt = f"{system_prompt}\nConversation History:\n{chat_history}\n\nFarmer: {request.message}\nKrishi-AI:"
+        mode_hint = {"schemes": "Focus on scheme information when relevant.", "thinking": "Explain the reasoning clearly."}.get(body.mode or "", "")
+        full_prompt = f"{system_prompt}\n{mode_hint}\nConversation History:\n{chat_history}\n\nFarmer: {body.message}\nKrishi-AI:"
 
         
         # 3. Call Local Microservice or Gemini (Async Wrapper)
-        local_service_resp = _query_local_agri_service(request.message, user_lang_name)
+        local_service_resp = await asyncio.to_thread(_query_local_agri_service, body.message, user_lang_name)
         if local_service_resp and local_service_resp.get("text"):
             answer = local_service_resp["text"]
+            answer_source = "local_model"
             logger.info("[ai_chat] Successfully answered via local AgriculturelLLM service.")
         else:
-            import asyncio
             loop = asyncio.get_event_loop()
-            answer = await loop.run_in_executor(None, lambda: _generate_chat_response(full_prompt, request.message, current_user))
+            try:
+                answer, answer_source = await asyncio.wait_for(
+                    loop.run_in_executor(None, lambda: _generate_chat_response(full_prompt, body.message, current_user, language_code)),
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("[Agri Tutor] Model response timed out. Using limited guidance.")
+                answer, answer_source = fallback_answer(body.message, language_code), "fallback"
 
         # 4. Save User & AI Message safely (non-blocking on commit errors)
         try:
-            user_msg = ChatMessage(user_id=current_user.id, role="user", text=request.message)
+            user_msg = ChatMessage(user_id=current_user.id, role="user", text=body.message)
             db.add(user_msg)
             ai_msg = ChatMessage(user_id=current_user.id, role="model", text=answer)
             db.add(ai_msg)
@@ -451,115 +471,31 @@ INSTRUCTIONS:
             logger.warning("[ai_chat] DB commit failed (non-critical): %s", db_err)
             db.rollback()
 
-        return {"response": answer}
+        return {"response": answer, "source": answer_source}
 
     except Exception as e:
         import traceback
         traceback.print_exc()
         logger.error("[ai_chat] Exception in chat endpoint: %s", e)
-        try:
-            fallback = _build_agronomic_fallback(
-                request.message,
-                user_name=current_user.name if current_user else "Farmer",
-                district=current_user.district if current_user else "India",
-                crops=current_user.crops if current_user else ""
-            )
-        except Exception:
-            fallback = "Namaste! October is the Rabi season. Top recommended crops for your region are Chickpea (Chana), Rabi Jowar, Wheat, and Mustard. Sowing late Oct–Nov with balanced NPK fertilizer ensures optimum yield."
-        return {"response": fallback}
+        language_code = body.language or current_user.language or "en"
+        language_code = language_code if language_code in LANGUAGES else "en"
+        return {"response": fallback_answer(body.message, language_code), "source": "fallback"}
 
-def _build_agronomic_fallback(message: str, user_name: str = "Farmer", district: str = "India", crops: str = "") -> str:
-    """
-    Intelligent domain-grounded agronomic fallback when external LLM APIs are momentarily unreachable.
-    Provides actionable seasonal advice, NPK dosage, sowing dates, and crop suggestions for the Indian sub-continent.
-    """
-    msg_lower = (message or "").lower()
-    name = user_name or "Farmer"
-    dist = district or "your district"
-    crops_text = crops or "staple regional crops"
-    
-    import datetime
-    month = datetime.date.today().month
-    # Oct - March: Rabi
-    if month in [10, 11, 12, 1, 2, 3]:
-        season_name = "Rabi Season (Winter/Spring)"
-        top_crops = (
-            "1. Chickpea / Chana (Bengal Gram): Sowing in late Oct–Nov, optimal seed rate 65–75 kg/ha. Apply NPK 20:50:20 kg/ha. Excellent drought tolerance and high market demand.\n"
-            "2. Rabi Jowar (Sorghum): Late Sep–Oct sowing, ideal for semi-arid black soils. High yield of both grain and livestock fodder.\n"
-            "3. Wheat: Optimal sowing Nov 1–25. Recommended varieties: HD-2967, GW-322. Apply NPK 120:60:40 kg/ha with irrigation at Crown Root Initiation (CRI).\n"
-            "4. Mustard / Rapeseed: Early Oct–late Oct sowing, seed rate 4–5 kg/ha. Highly lucrative oilseed with low water requirement.\n"
-            "5. Safflower (Kardi): Ideal for moisture retentive soils, deep root system withstands mid-season dry spells."
-        )
-    elif month in [4, 5, 6]:
-        season_name = "Zaid Season (Summer)"
-        top_crops = (
-            "1. Summer Moong / Urad: 60-day maturity crop, enriches soil nitrogen.\n"
-            "2. Watermelon & Muskmelon: High market value with drip irrigation.\n"
-            "3. Cucumber & Gourds: Continuous harvesting with trellis support.\n"
-            "4. Fodder Crops (Maize + Cowpea): Sustains livestock during summer dry months."
-        )
-    else:
-        season_name = "Kharif Season (Monsoon)"
-        top_crops = (
-            "1. Soybean: Sowing with onset of monsoon, seed treatment with Rhizobium + PSB.\n"
-            "2. Cotton: Deep black soil, spacing 90x60 cm. Integrated Pest Management for bollworm.\n"
-            "3. Rice / Paddy: Nursery preparation in June, transplanting 20–25 day seedlings.\n"
-            "4. Maize & Jowar: High biomass potential with balanced NPK."
-        )
+def _build_agronomic_fallback(message: str, user_name: str = "Farmer", district: str = "India", crops: str = "", language: str = "en") -> str:
+    return fallback_answer(message, language)
 
-    if any(k in msg_lower for k in ["crop", "season", "grow", "sow", "plant", "produce", "what to"]):
-        return (
-            f"Namaste {name}! For {dist} during the current {season_name}, here are the best recommended crops:\n\n"
-            f"{top_crops}\n\n"
-            f"Key Advisory for your field:\n"
-            f"• Soil Prep: Incorporate 4–5 tonnes/acre of well-rotted FYM or compost.\n"
-            f"• Seed Treatment: Treat seeds with Trichoderma (5g/kg) or Carbendazim to prevent root rot.\n"
-            f"• Soil Testing: Verify NPK and micro-nutrients (Zinc & Boron) before sowing."
-        )
 
-    if any(k in msg_lower for k in ["fertilizer", "npk", "urea", "dap", "dose", "manure"]):
-        return (
-            f"Namaste {name}! General balanced fertilizer recommendations for {season_name} crops:\n\n"
-            f"• Wheat: N:P:K = 120:60:40 kg/ha (Apply 50% N + 100% P & K as basal; top dress remaining N in 2 splits).\n"
-            f"• Chickpea / Pulses: N:P:K = 20:50:20 kg/ha + 20 kg/ha Sulphur for maximum nodulation.\n"
-            f"• Mustard: N:P:K = 80:40:40 kg/ha + 30 kg/ha Elemental Sulphur.\n"
-            f"• Organic Boost: Apply Vermicompost (2 tonnes/acre) or Jeevamrut every 15 days with irrigation."
-        )
-
-    if any(k in msg_lower for k in ["pest", "disease", "yellow", "spot", "insect", "fungus", "spray"]):
-        return (
-            f"Namaste {name}! For pest and disease control in {crops_text} ({dist}):\n\n"
-            f"• Fungal Leaf Spots / Blight: Spray Mancozeb 75% WP @ 2.5 g/L or Azoxystrobin @ 1 mL/L.\n"
-            f"• Sucking Pests (Aphids/Thrips/Whitefly): Spray Neem Oil 10,000 ppm @ 3 mL/L or Imidacloprid 17.8% SL @ 0.5 mL/L.\n"
-            f"• Caterpillar / Pod Borer: Install Pheromone traps (5/acre) and spray Emamectin Benzoate 5% SG @ 0.4 g/L.\n"
-            f"Always spray in late afternoon and wear protective equipment."
-        )
-
-    return (
-        f"Namaste {name}! Krishi-AI expert advisor here for your farm in {dist} (Crops: {crops_text}).\n\n"
-        f"We are currently in {season_name}. Key field priorities:\n"
-        f"• Timely sowing of Rabi crops (Chickpea, Rabi Jowar, Wheat, Mustard)\n"
-        f"• Seed treatment with biofertilizers (Rhizobium + PSB)\n"
-        f"• Preserving residual soil moisture with light mulching\n\n"
-        f"Feel free to ask about specific crop varieties, fertilizer doses, disease remedies, or Mandi APMC rates!"
-    )
-
-def _generate_chat_response(prompt: str, user_message: str = "", user: User = None) -> str:
-    """Helper to run Gemini call with multi-model cascade and domain fallback"""
-    model = _get_gemini_model()
-    if model:
-        try:
+def _generate_chat_response(prompt: str, user_message: str = "", user: User = None, language: str = "en") -> tuple[str, str]:
+    """Generate an answer, or return clearly identified question specific guidance."""
+    try:
+        model = _get_gemini_model()
+        if model:
             response = model.generate_content(prompt)
             if response and response.text and response.text.strip():
-                return response.text.strip()
-        except Exception as exc:
-            logger.warning("[_generate_chat_response] Gemini generation failed: %s. Using domain agronomic advisory.", exc)
-    
-    # Domain fallback ensures 100% uptime and instant high-value response
-    user_name = user.name if user else "Farmer"
-    district = user.district if user else "India"
-    crops = user.crops if user else ""
-    return _build_agronomic_fallback(user_message, user_name=user_name, district=district, crops=crops)
+                return response.text.strip(), "gemini"
+    except Exception as exc:
+        logger.warning("[Agri Tutor] Model generation failed (%s). Using limited guidance.", type(exc).__name__)
+    return fallback_answer(user_message, language), "fallback"
 
 
 DISEASE_INFERENCE_TIMEOUT = float(os.getenv("DISEASE_INFERENCE_TIMEOUT_SECONDS", "60.0"))  # 60s covers Keras cold-load + inference
@@ -844,5 +780,3 @@ async def diagnose_crop(
             except Exception:
                 pass
         return _safe_delayed_fallback("AI service response")
-
-

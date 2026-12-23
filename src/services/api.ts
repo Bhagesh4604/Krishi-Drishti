@@ -465,9 +465,9 @@ export const marketService = {
 };
 
 export const aiService = {
-  chat: async (message: string) => {
+  chat: async (message: string, options: { language?: string; mode?: string } = {}) => {
     const response = await resilientDispatcher.execute(
-      () => api.post<{ response: string }>('/ai/chat', { message }),
+      () => api.post<{ response: string; source?: string }>('/ai/chat', { message, ...options }),
       {
         priority: PriorityLevel.HIGH,
         maxRetries: 3,

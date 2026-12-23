@@ -158,13 +158,12 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
     }
 
     try {
-      let finalMessage = userMsg;
-      if (isThinkingMode) finalMessage = `[Mode: Deep Thinking] ${userMsg}`;
-      else if (mode === 'schemes') finalMessage = `[Mode: Schemes] ${userMsg}`;
-
-      const data = await aiService.chat(finalMessage);
+      const data = await aiService.chat(userMsg, {
+        language,
+        mode: isThinkingMode ? 'thinking' : mode,
+      });
       const aiText = data.response || "I can't answer that right now.";
-      setMessages(prev => [...prev, { role: 'model', text: aiText }]);
+      setMessages(prev => [...prev, { role: 'model', text: aiText, source: data.source }]);
 
     } catch (error) {
       console.error("Chat error:", error);
@@ -471,7 +470,9 @@ const ChatScreen: React.FC<ChatScreenProps> = ({ navigateTo, language, t, onOpen
                       <div className="mt-2 pt-2 border-t border-gray-100 flex items-center justify-between">
                         <div className="flex items-center gap-1">
                           <Sparkles size={8} className={`text-${theme.accent}-500`} />
-                          <span className="text-[8px] font-black text-gray-400 uppercase tracking-widest">AI Response</span>
+                          <span className="text-[8px] font-black text-gray-400 uppercase tracking-widest">
+                            {msg.source === 'fallback' ? 'Limited guidance · AI unavailable' : 'AI Response'}
+                          </span>
                         </div>
                         <motion.button
                           whileTap={{ scale: 0.9 }}

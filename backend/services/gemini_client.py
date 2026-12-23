@@ -1,7 +1,7 @@
 """
 Shared Gemini Client Builder — Krishi-Drishti
-Supports both standard Google AI Studio keys (`AIza...`) and
-Google Cloud Vertex AI Express Mode keys (`AQ....` -> `vertexai=True`).
+Supports the Gemini Developer API and explicitly configured Vertex AI Express mode.
+Both standard and authorization keys can be created in Google AI Studio.
 """
 
 import logging
@@ -22,14 +22,16 @@ def get_gemini_api_key() -> str:
 
 
 def is_vertex_express_key(api_key: Optional[str] = None) -> bool:
-    """Return True when the API key or env flag requires Vertex AI Express mode."""
+    """Select Vertex Express only when explicitly configured.
+
+    An AQ. prefix can also identify a Gemini Developer API authorization key.
+    """
     flag = (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower()
     if flag in {"true", "1", "yes"}:
         return True
     if flag in {"false", "0", "no"}:
         return False
-    key = (api_key if api_key is not None else get_gemini_api_key()).strip()
-    return key.startswith("AQ.")
+    return False
 
 
 def get_gemini_mode_info() -> dict[str, Any]:
@@ -51,4 +53,4 @@ def build_genai_client(api_key: Optional[str] = None, genai_mod: Any = None) -> 
         return None
     if is_vertex_express_key(key):
         return mod.Client(vertexai=True, api_key=key)
-    return mod.Client(api_key=key)
+    return mod.Client(api_key=key, vertexai=False)

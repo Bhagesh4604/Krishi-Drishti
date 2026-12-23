@@ -39,9 +39,9 @@ def _chunk_text(text: str, chunk_size: int = 600, overlap: int = 100) -> list[st
         if len(chunk) > 50:  # Skip tiny fragments
             chunks.append(chunk)
 
-        start += len(chunk) - overlap  # Slide forward with overlap
-        if start <= 0:
+        if end >= len(text):
             break
+        start += max(1, len(chunk) - overlap)  # Always advance, including short final chunks
 
     return chunks
 
@@ -67,6 +67,8 @@ def get_rag_engine() -> HybridSearchEngine:
     # Locate the corpus file — it sits at the project root (parent of backend/)
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     corpus_path = os.path.join(backend_dir, "Machine Learning in Agriculture.txt")
+    if not os.path.exists(corpus_path):
+        corpus_path = os.path.join(os.path.dirname(backend_dir), "Machine Learning in Agriculture.txt")
 
     # Build search engine (768-dim for Gemini text-embedding-004)
     engine = HybridSearchEngine(embedding_function=_get_embeddings, dimension=768)
@@ -80,13 +82,8 @@ def get_rag_engine() -> HybridSearchEngine:
             chunks = _chunk_text(corpus_text, chunk_size=600, overlap=100)
             print(f"[RAG] Indexing {len(chunks)} chunks from 'Machine Learning in Agriculture.txt'...")
 
-            # Index in batches of 50 to avoid Gemini API rate limits
-            batch_size = 50
-            for i in range(0, len(chunks), batch_size):
-                batch = chunks[i: i + batch_size]
-                meta = [{"source": "ML_in_Agriculture", "chunk_id": i + j} for j in range(len(batch))]
-                engine.add_documents(batch, meta)
-                print(f"[RAG]   Indexed chunks {i}–{i + len(batch) - 1}")
+            # Build the lexical index once for the complete corpus.
+            engine.add_documents(chunks, [{"source": "ML_in_Agriculture", "chunk_id": i} for i in range(len(chunks))])
 
             print(f"[RAG] [OK] Corpus indexed: {len(chunks)} chunks ready for retrieval.")
         except Exception as e:

@@ -13,11 +13,11 @@ if __package__ is None or __package__ == "":
 warnings.filterwarnings("ignore", category=FutureWarning, module="google.generativeai")
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
 _here = os.path.dirname(os.path.abspath(__file__))
 _parent = os.path.dirname(_here)
-load_dotenv(os.path.join(_parent, ".env"), override=True)
-load_dotenv(os.path.join(_here, ".env"), override=True)
+# Keep deployment environment variables ahead of local dotenv files.
+load_dotenv(os.path.join(_here, ".env"), override=False)
+load_dotenv(os.path.join(_parent, ".env"), override=False)
 
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
