@@ -5,18 +5,29 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', '');
+  const proxyTarget = (env.VITE_API_URL || 'https://krishi-drishti-api.onrender.com/api').replace(/\/api\/?$/, '');
   return {
     server: {
       port: 3000,
       host: '0.0.0.0',
+      watch: {
+        ignored: [
+          '**/backend/**',
+          '**/android/**',
+          '**/dist/**',
+          '**/.git/**',
+          '**/Documents/**',
+          '**/presentation/**',
+        ],
+      },
       proxy: {
         '/api': {
-          target: 'https://krishi-drishti-api.onrender.com',
+          target: proxyTarget,
           changeOrigin: true,
           secure: true,
         },
         '/analyze-audio': {
-          target: 'https://krishi-drishti-api.onrender.com',
+          target: proxyTarget,
           changeOrigin: true,
           secure: true,
         },

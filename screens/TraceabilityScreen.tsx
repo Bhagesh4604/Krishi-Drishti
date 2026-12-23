@@ -33,7 +33,7 @@ const CycleIntro: React.FC<{ onDone: () => void }> = ({ onDone }) => {
   const skip = () => { localStorage.setItem(INTRO_KEY, '1'); onDone(); };
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-end justify-center bg-black/50 backdrop-blur-sm">
+    <div className="absolute inset-0 z-[200] flex items-end justify-center bg-black/50 backdrop-blur-sm">
       <motion.div initial={{ y: 200 }} animate={{ y: 0 }} exit={{ y: 200 }} className="bg-white w-full max-w-md rounded-t-3xl p-6 shadow-2xl">
         <div className="w-10 h-1 rounded-full mx-auto mb-5" style={{ background: '#E0E0E0' }} />
         <div className="flex justify-between items-center mb-5">
@@ -71,7 +71,7 @@ const QRPanel: React.FC<{ token: HarvestToken; onClose: () => void }> = ({ token
   const copy = () => navigator.clipboard.writeText(url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center p-6 bg-black/50 backdrop-blur-sm" onClick={onClose}>
+    <div className="absolute inset-0 z-[200] flex items-center justify-center p-6 bg-black/50 backdrop-blur-sm" onClick={onClose}>
       <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} onClick={e => e.stopPropagation()} className="w-full max-w-xs bg-white rounded-3xl overflow-hidden shadow-2xl">
         <div className="p-6 pb-4">
            <div className="flex justify-between items-start mb-4">
@@ -129,7 +129,7 @@ const TransferPanel: React.FC<{ token: HarvestToken; onClose: () => void; onSucc
   const inputClass = "w-full rounded-xl p-3.5 text-sm font-medium outline-none transition-all border border-gray-200 focus:border-green-500 focus:ring-4 focus:ring-green-50 bg-gray-50";
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-end justify-center bg-black/50 backdrop-blur-sm" onClick={onClose}>
+    <div className="absolute inset-0 z-[200] flex items-end justify-center bg-black/50 backdrop-blur-sm" onClick={onClose}>
       <motion.div initial={{ y: 200 }} animate={{ y: 0 }} exit={{ y: 200 }} onClick={e => e.stopPropagation()} className="w-full max-w-md bg-white rounded-t-3xl p-6 shadow-2xl">
         <div className="w-10 h-1 rounded-full mx-auto mb-5" style={{ background: '#E0E0E0' }} />
         <h3 className="text-lg font-black mb-1" style={{ color: '#001A11' }}>Transfer Custody</h3>
@@ -220,7 +220,7 @@ const MintWizard: React.FC<{ plots: any[]; onClose: () => void; onSuccess: () =>
   const inputCls = "w-full rounded-xl p-3.5 text-sm font-medium outline-none border border-gray-200 focus:border-green-500 bg-white shadow-sm";
 
   return (
-    <div className="fixed inset-0 z-[200] flex flex-col bg-white">
+    <div className="absolute inset-0 z-[200] flex flex-col bg-white">
       <div className="px-5 pt-12 pb-4 flex items-center justify-between sticky top-0 bg-white z-10" style={{ borderBottom: '1px solid #F0F0F0' }}>
          <div className="flex items-center gap-3">
             <button onClick={() => step > 0 ? setStep(s => s - 1) : onClose()} className="w-8 h-8 flex items-center justify-center rounded-full bg-gray-50 border border-gray-200">
