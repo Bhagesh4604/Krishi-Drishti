@@ -342,6 +342,8 @@ const AppContent: React.FC = () => {
       // Resolve location asynchronously without hardcoding Nagpur while waiting on GPS/permissions.
       refreshLocation();
 
+      const hasVerifyDeepLink = Boolean(new URLSearchParams(window.location.search).get('verify'));
+
       // ── INSTANT STARTUP: restore cached profile synchronously so the UI
       // renders immediately without waiting on GPS/network. Fresh data is
       // re-synced in the background afterwards. ──
@@ -355,7 +357,9 @@ const AppContent: React.FC = () => {
               cached.crops = cached.crops.split(',').filter(Boolean);
             }
             setUser(cached);
-            setCurrentScreen(cached.name ? 'home' : 'profile');
+            if (!hasVerifyDeepLink) {
+              setCurrentScreen(cached.name ? 'home' : 'profile');
+            }
             if (cached.language) setLanguage(cached.language);
             setLoading(false); // show app NOW — no spinner while network wakes up
             restoredFromCache = true;
@@ -365,9 +369,11 @@ const AppContent: React.FC = () => {
           }
         }
       } else {
-        // No token at all: go straight to auth without a spinner
+        // No token at all: go straight to auth without a spinner (unless verifying a QR link)
         log("[App] No token, go to Auth");
-        setCurrentScreen('auth');
+        if (!hasVerifyDeepLink) {
+          setCurrentScreen('auth');
+        }
         setLoading(false);
         restoredFromCache = true;
       }
@@ -396,7 +402,9 @@ const AppContent: React.FC = () => {
             localStorage.setItem('ks_profile_cache', JSON.stringify(profile));
 
             setUser(profile);
-            setCurrentScreen(profile.name ? 'home' : 'profile');
+            if (!hasVerifyDeepLink) {
+              setCurrentScreen(profile.name ? 'home' : 'profile');
+            }
             if (profile.language) setLanguage(profile.language);
             log("[App] Profile loaded, going to: " + (profile.name ? 'home' : 'profile'));
           } catch (profileErr: any) {

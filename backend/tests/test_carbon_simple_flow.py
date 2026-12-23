@@ -812,3 +812,52 @@ def test_bioacoustic_gemini_multimodal_path(isolated_client, monkeypatch):
     assert data["heuristic"] is False
     assert data["analysis_method"] == "Gemini Bioacoustic AI"
     assert data["spectral_metrics"]["dominant_frequency_hz"] >= 5000
+
+
+def test_traceability_public_certificate_shows_complete_sections(isolated_client):
+    """Minting a harvest token produces complete public JSON verify and HTML certificate pages."""
+    client = isolated_client["client"]
+    farmer_headers = isolated_client["farmer_headers"]
+    plot_a_id = isolated_client["plot_a_id"]
+
+    mint_res = client.post(
+        "/api/trace/mint",
+        headers=farmer_headers,
+        json={
+            "plot_id": plot_a_id,
+            "crop_type": "Paddy",
+            "variety": "Sona Masuri",
+            "harvest_date": "2026-12-20",
+            "yield_kg": 1800,
+            "area_harvested_acres": 2.0,
+            "chemical_inputs": [
+                {"name": "Neem Cake", "quantity": "25", "unit": "kg/ha", "applied_date": "2026-11-10"}
+            ],
+            "geo_lat": 13.005,
+            "geo_lng": 77.505,
+        },
+    )
+    assert mint_res.status_code == 200, mint_res.text
+    token_id = mint_res.json()["token_id"]
+
+    verify_res = client.get(f"/api/trace/verify/{token_id}")
+    assert verify_res.status_code == 200
+    assert verify_res.json()["hash_payload"]
+    assert verify_res.json()["crop_type"] == "Paddy"
+
+    cert_res = client.get(f"/api/trace/certificate/{token_id}")
+    assert cert_res.status_code == 200
+    assert "text/html" in cert_res.headers.get("content-type", "")
+    html_body = cert_res.text
+    for expected in (
+        token_id,
+        "SHA-256 HASH INTEGRITY VERIFIED",
+        "Sona Masuri",
+        "Neem Cake",
+        "East Paddy Block",
+        "Supply Chain Custody Chain",
+        "Cryptographic Audit Proof",
+    ):
+        assert expected in html_body, f"Missing '{expected}' in public certificate HTML"
+
+    assert client.get("/api/trace/certificate/KD-HTK-NONEXISTENT").status_code == 404

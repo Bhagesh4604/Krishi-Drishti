@@ -285,6 +285,7 @@ export const getEvidenceUploadLocation = async (): Promise<{ lat: number; lng: n
 
 const LIVE_BACKEND_URL = 'https://krishi-drishti-api.onrender.com/api';
 const API_BASE_URL = import.meta.env.VITE_API_URL || LIVE_BACKEND_URL;
+export const API_ORIGIN = API_BASE_URL.replace(/\/api\/?$/, '');
 
 // NOTE: Do NOT override axios.defaults.adapter here.
 // CapacitorHttp (enabled in capacitor.config.ts) intercepts ALL HTTP calls natively

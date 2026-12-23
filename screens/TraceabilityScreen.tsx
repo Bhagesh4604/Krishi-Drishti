@@ -1,14 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   ArrowLeft, Plus, X, Loader2,
   Copy, Share2, CheckCircle2,
   Trash2, ArrowRightLeft, Shield,
-  Camera, AlertCircle, Link2
+  Camera, AlertCircle, Link2, QrCode, ScanLine
 } from 'lucide-react';
 import { Screen, HarvestToken, ChemicalInput } from '../types';
-import { traceabilityService, plotService, getUserLocation } from '../src/services/api';
+import { traceabilityService, plotService, getUserLocation, API_ORIGIN } from '../src/services/api';
 
 interface Props {
   navigateTo: (screen: Screen, data?: any) => void;
@@ -65,8 +65,168 @@ const CycleIntro: React.FC<{ onDone: () => void }> = ({ onDone }) => {
   );
 };
 
-const QRPanel: React.FC<{ token: HarvestToken; onClose: () => void }> = ({ token, onClose }) => {
-  const url = `${window.location.origin}?verify=${token.token_id}`;
+const extractTokenFromScan = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    if (trimmed.includes('verify=')) {
+      const u = new URL(trimmed.startsWith('http') ? trimmed : `https://x/${trimmed.replace(/^\/+/, '')}`);
+      const v = u.searchParams.get('verify');
+      if (v) return v.trim();
+    }
+    if (trimmed.includes('/')) {
+      const parts = trimmed.split('?')[0].split('/').filter(Boolean);
+      return parts[parts.length - 1] || trimmed;
+    }
+  } catch { /* fallback to trimmed input */ }
+  return trimmed;
+};
+
+const QRScannerPanel: React.FC<{ onClose: () => void; onResolved: (tokenId: string) => void }> = ({ onClose, onResolved }) => {
+  const [manualId, setManualId] = useState('');
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let rafTimer: number | null = null;
+
+    const stopCam = () => {
+      if (rafTimer !== null) window.clearTimeout(rafTimer);
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(t => t.stop());
+        streamRef.current = null;
+      }
+    };
+
+    (async () => {
+      const BarcodeDetectorCtor = (window as any).BarcodeDetector;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setScanError('Camera unavailable here. Enter a Token ID (KD-HTK-...) or paste the scanned URL below.');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        setCameraActive(true);
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        if (!BarcodeDetectorCtor) {
+          setScanError('Auto QR detection is unsupported in this WebView — enter or paste Token ID below.');
+          return;
+        }
+        const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+        const tick = async () => {
+          if (cancelled || !videoRef.current) return;
+          try {
+            if (videoRef.current.readyState >= 2) {
+              const codes = await detector.detect(videoRef.current);
+              if (codes && codes.length > 0 && codes[0].rawValue) {
+                const parsed = extractTokenFromScan(codes[0].rawValue);
+                if (parsed) {
+                  stopCam();
+                  onResolved(parsed);
+                  return;
+                }
+              }
+            }
+          } catch { /* ignore transient detection frame errors */ }
+          rafTimer = window.setTimeout(tick, 300);
+        };
+        rafTimer = window.setTimeout(tick, 300);
+      } catch {
+        setScanError('Allow camera permission or enter a Token ID manually below.');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      stopCam();
+    };
+  }, [onResolved]);
+
+  const submitManual = () => {
+    const parsed = extractTokenFromScan(manualId);
+    if (!parsed) return;
+    onResolved(parsed);
+  };
+
+  return (
+    <div className="absolute inset-0 z-[200] flex flex-col bg-[#0A0D0B] text-white">
+      <div
+        className="px-5 pb-4 flex items-center justify-between border-b border-white/10"
+        style={{ paddingTop: 'calc(max(var(--kd-safe-top), 24px) + 0.5rem)' }}
+      >
+        <div className="flex items-center gap-3">
+          <button onClick={onClose} className="w-8 h-8 flex items-center justify-center rounded-full bg-white/10 text-white">
+            <ArrowLeft size={16} />
+          </button>
+          <div>
+            <h3 className="text-base font-bold">Scan Traceability QR</h3>
+            <p className="text-[11px] text-emerald-400 font-semibold">Inspect complete provenance record</p>
+          </div>
+        </div>
+        <button onClick={onClose} className="p-2 text-white/60"><X size={18} /></button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-5 flex flex-col justify-between gap-5">
+        <div className="relative w-full aspect-[4/3] rounded-3xl overflow-hidden bg-black border border-emerald-500/30 flex items-center justify-center">
+          <video ref={videoRef} playsInline muted className={`w-full h-full object-cover ${cameraActive ? 'opacity-100' : 'opacity-20'}`} />
+          <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+            <div className="w-48 h-48 rounded-2xl border-2 border-emerald-400/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
+          </div>
+          {!cameraActive && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+              <QrCode size={40} className="text-emerald-400 mb-2" />
+              <p className="text-xs text-white/70">Point camera at a Krishi-Drishti Harvest QR</p>
+            </div>
+          )}
+        </div>
+
+        {scanError && (
+          <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2.5">
+            {scanError}
+          </p>
+        )}
+
+        <div className="bg-white/5 border border-white/10 rounded-2xl p-4 space-y-3">
+          <label className="text-[10px] font-bold uppercase tracking-widest text-white/60 block">
+            Or enter Token ID / scanned QR link
+          </label>
+          <input
+            value={manualId}
+            onChange={e => setManualId(e.target.value)}
+            placeholder="KD-HTK-2026-00001"
+            className="w-full rounded-xl p-3 text-sm font-mono bg-black/50 border border-white/15 text-white outline-none focus:border-emerald-400"
+            onKeyDown={e => e.key === 'Enter' && submitManual()}
+          />
+          <button
+            onClick={submitManual}
+            disabled={!manualId.trim()}
+            className="w-full py-3.5 rounded-xl font-bold text-sm text-[#001A11] disabled:opacity-40 transition-all"
+            style={{ background: '#00BB78' }}
+          >
+            View Complete Traceability
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const QRPanel: React.FC<{ token: HarvestToken; onClose: () => void; onViewFull: () => void }> = ({ token, onClose, onViewFull }) => {
+  const url = `${API_ORIGIN}/api/trace/certificate/${encodeURIComponent(token.token_id)}`;
   const [copied, setCopied] = useState(false);
   const copy = () => navigator.clipboard.writeText(url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
 
@@ -86,7 +246,7 @@ const QRPanel: React.FC<{ token: HarvestToken; onClose: () => void }> = ({ token
               <QRCodeSVG value={url} size={160} level="H" fgColor="#001A11" />
            </div>
            
-           <div className="grid grid-cols-2 gap-2 mb-4">
+           <div className="grid grid-cols-2 gap-2 mb-3">
               <div className="p-3 rounded-xl" style={{ background: '#F7F9F8' }}>
                  <p className="text-[10px] uppercase font-black" style={{ color: '#616B68' }}>Crop</p>
                  <p className="text-xs font-bold mt-0.5" style={{ color: '#001A11' }}>{token.crop_type}</p>
@@ -96,12 +256,20 @@ const QRPanel: React.FC<{ token: HarvestToken; onClose: () => void }> = ({ token
                  <p className="text-xs font-bold mt-0.5" style={{ color: '#00BB78' }}>{(token.carbon_footprint_kg_co2e || 0).toFixed(1)}kg</p>
               </div>
            </div>
+
+           <button
+             onClick={onViewFull}
+             className="w-full py-3 rounded-xl text-xs font-bold text-white flex justify-center items-center gap-1.5 shadow-sm active:scale-95 transition-transform"
+             style={{ background: '#001A11' }}
+           >
+             <Shield size={14} style={{ color: '#00BB78' }} /> Open Complete Traceability
+           </button>
         </div>
         <div className="grid grid-cols-2 border-t border-gray-100">
-           <button onClick={copy} className="py-4 text-xs font-bold flex justify-center items-center gap-2 border-r border-gray-100 transition-colors hover:bg-gray-50" style={{ color: '#001A11' }}>
-             {copied ? <CheckCircle2 size={14} style={{ color: '#00BB78' }}/> : <Copy size={14}/>} {copied ? 'Copied' : 'Copy'}
+           <button onClick={copy} className="py-3.5 text-xs font-bold flex justify-center items-center gap-2 border-r border-gray-100 transition-colors hover:bg-gray-50" style={{ color: '#001A11' }}>
+             {copied ? <CheckCircle2 size={14} style={{ color: '#00BB78' }}/> : <Copy size={14}/>} {copied ? 'Copied' : 'Copy Link'}
            </button>
-           <button onClick={() => navigator.share?.({ title: token.token_id, url }).catch(copy)} className="py-4 text-xs font-bold flex justify-center items-center gap-2 transition-colors hover:bg-green-50" style={{ color: '#00BB78' }}>
+           <button onClick={() => navigator.share?.({ title: token.token_id, url }).catch(copy)} className="py-3.5 text-xs font-bold flex justify-center items-center gap-2 transition-colors hover:bg-green-50" style={{ color: '#00BB78' }}>
              <Share2 size={14}/> Share
            </button>
         </div>
@@ -392,6 +560,7 @@ const TraceabilityScreen: React.FC<Props> = ({ navigateTo, preSelectedProjectId 
   const [plots, setPlots] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showMint, setShowMint] = useState(false);
+  const [showScan, setShowScan] = useState(false);
   const [showQR, setShowQR] = useState(false);
   const [showTransfer, setShowTransfer] = useState(false);
   const [selectedToken, setSelectedToken] = useState<HarvestToken | null>(null);
@@ -426,9 +595,14 @@ const TraceabilityScreen: React.FC<Props> = ({ navigateTo, preSelectedProjectId 
                <p className="text-[11px] font-semibold" style={{ color: '#00BB78' }}>Traceability Ledger</p>
             </div>
          </div>
-         <button onClick={() => setShowMint(true)} className="w-8 h-8 flex items-center justify-center rounded-full text-white shadow-md active:scale-95 transition-transform" style={{ background: '#00BB78' }}>
-            <Plus size={16} />
-         </button>
+         <div className="flex items-center gap-2">
+            <button onClick={() => setShowScan(true)} className="h-8 px-2.5 flex items-center gap-1 rounded-full bg-gray-100 text-gray-800 text-[11px] font-bold active:scale-95 transition-transform">
+               <ScanLine size={14} style={{ color: '#00BB78' }} /> Scan QR
+            </button>
+            <button onClick={() => setShowMint(true)} className="w-8 h-8 flex items-center justify-center rounded-full text-white shadow-md active:scale-95 transition-transform" style={{ background: '#00BB78' }}>
+               <Plus size={16} />
+            </button>
+         </div>
       </div>
 
       {/* ── HERO STATS CARD ── */}
@@ -511,17 +685,16 @@ const TraceabilityScreen: React.FC<Props> = ({ navigateTo, preSelectedProjectId 
                           </div>
                        </div>
                     </div>
-                    <div className="grid grid-cols-2 divide-x divide-gray-100 bg-gray-50">
+                    <div className={`grid ${token.status === 'Minted' ? 'grid-cols-3' : 'grid-cols-2'} divide-x divide-gray-100 bg-gray-50`}>
                        <button onClick={() => { setSelectedToken(token); setShowQR(true); }} className="py-3 text-[11px] font-bold flex justify-center items-center gap-1.5 transition-colors hover:bg-gray-100" style={{ color: '#001A11' }}>
-                          <Copy size={12} /> View QR
+                          <QrCode size={12} /> View QR
                        </button>
-                       {token.status === 'Minted' ? (
+                       <button onClick={() => navigateTo('trace-verify', { tokenId: token.token_id })} className="py-3 text-[11px] font-bold flex justify-center items-center gap-1.5 transition-colors hover:bg-gray-100" style={{ color: '#001A11' }}>
+                          <Shield size={12} style={{ color: '#00BB78' }} /> Details
+                       </button>
+                       {token.status === 'Minted' && (
                           <button onClick={() => { setSelectedToken(token); setShowTransfer(true); }} className="py-3 text-[11px] font-bold flex justify-center items-center gap-1.5 transition-colors hover:bg-green-50" style={{ color: '#00BB78' }}>
                              <ArrowRightLeft size={12} /> Transfer
-                          </button>
-                       ) : (
-                          <button onClick={() => navigateTo('trace-verify', { tokenId: token.token_id })} className="py-3 text-[11px] font-bold flex justify-center items-center gap-1.5 transition-colors hover:bg-gray-100" style={{ color: '#616B68' }}>
-                             <Shield size={12} /> Verify
                           </button>
                        )}
                     </div>
@@ -534,7 +707,10 @@ const TraceabilityScreen: React.FC<Props> = ({ navigateTo, preSelectedProjectId 
                  <div key={token.token_id} className="relative">
                     <div className="absolute -left-6 w-4 h-4 rounded-full bg-white border-4 top-1" style={{ borderColor: '#00BB78' }} />
                     <div className="bg-white p-4 rounded-2xl border shadow-sm ml-2" style={{ borderColor: '#F0F0F0' }}>
-                       <p className="text-[9px] font-black uppercase tracking-wider mb-1" style={{ color: '#00BB78' }}>Block #{token.sequence_number}</p>
+                       <div className="flex justify-between items-center mb-1">
+                          <p className="text-[9px] font-black uppercase tracking-wider" style={{ color: '#00BB78' }}>Block #{token.sequence_number}</p>
+                          <button onClick={() => navigateTo('trace-verify', { tokenId: token.token_id })} className="text-[10px] font-bold text-emerald-700 hover:underline">View Certificate →</button>
+                       </div>
                        <h4 className="text-sm font-bold" style={{ color: '#001A11' }}>{token.token_id}</h4>
                        <p className="text-xs font-mono text-gray-400 mt-2 break-all">{token.token_hash?.slice(0,32)}...</p>
                     </div>
@@ -547,7 +723,25 @@ const TraceabilityScreen: React.FC<Props> = ({ navigateTo, preSelectedProjectId 
       <AnimatePresence>
          {showIntro && <CycleIntro onDone={() => setShowIntro(false)} />}
          {showMint && <MintWizard plots={plots} onClose={() => setShowMint(false)} onSuccess={load} />}
-         {showQR && selectedToken && <QRPanel token={selectedToken} onClose={() => setShowQR(false)} />}
+         {showScan && (
+           <QRScannerPanel
+             onClose={() => setShowScan(false)}
+             onResolved={(id) => {
+               setShowScan(false);
+               navigateTo('trace-verify', { tokenId: id });
+             }}
+           />
+         )}
+         {showQR && selectedToken && (
+           <QRPanel
+             token={selectedToken}
+             onClose={() => setShowQR(false)}
+             onViewFull={() => {
+               setShowQR(false);
+               navigateTo('trace-verify', { tokenId: selectedToken.token_id });
+             }}
+           />
+         )}
          {showTransfer && selectedToken && <TransferPanel token={selectedToken} onClose={() => setShowTransfer(false)} onSuccess={load} />}
       </AnimatePresence>
     </div>
